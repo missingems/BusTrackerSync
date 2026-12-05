@@ -173,7 +173,7 @@ function makeSubscriptionHandler({ ref, now = () => Date.now() }) {
       await ref().child(subscriberId(token)).remove();
       return response.status(204).end();
     }
-    if (request.method !== "PUT") return response.status(405).end();
+    if (request.method !== "PUT" && request.method !== "POST") return response.status(405).end();
     const subscription = parseSubscription(request.body);
     if (!subscription) return response.status(400).send("bad subscription");
     const child = ref().child(subscriberId(subscription.token));
@@ -186,6 +186,7 @@ function makeSubscriptionHandler({ ref, now = () => Date.now() }) {
       environment: subscription.environment,
       lines: subscription.lines,
       quiet: subscription.quiet,
+      ...(request.method === "POST" ? { watch: true } : {}),
       updatedAt: now(),
     });
     return response.status(204).end();
@@ -198,7 +199,7 @@ function readSubscribers(value) {
     if (!record || !parseToken(record.token) || !["sandbox", "production"].includes(record.environment)) continue;
     const lines = Array.isArray(record.lines) ? record.lines.filter((line) => APP_LINES.includes(line)) : [];
     if (lines.length === 0) continue;
-    subscribers[id] = { token: record.token, environment: record.environment, lines, quiet: record.quiet ?? null };
+    subscribers[id] = { token: record.token, environment: record.environment, lines, quiet: record.quiet ?? null, watch: record.watch === true };
   }
   return subscribers;
 }
@@ -414,6 +415,7 @@ async function tick({ fetchAlerts, stateRef, subscribersRef, apns, now = () => D
         pushType: "alert",
         headers: send.headers,
         id: send.id,
+        watch: subscriber.watch,
       });
     } catch (error) {
       responses[index] = { status: 0, reason: error.message };

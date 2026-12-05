@@ -313,8 +313,41 @@ test("subscription endpoint rejects bad input and other methods", async () => {
   assert.equal((await call(handler, "DELETE", {})).statusCode, 400);
   assert.equal((await call(handler, "DELETE", undefined)).statusCode, 400);
   assert.equal((await call(handler, "GET")).statusCode, 405);
-  assert.equal((await call(handler, "POST", {})).statusCode, 405);
+  assert.equal((await call(handler, "POST", {})).statusCode, 400);
+  assert.equal((await call(handler, "PATCH", {})).statusCode, 405);
   assert.deepEqual(ref.data, {});
+});
+
+test("a watch registers by POST and is pushed on the watch topic with the same payload", async () => {
+  const ref = memoryRef({});
+  const handler = makeSubscriptionHandler({ ref: () => ref, now: () => 1234 });
+  assert.equal((await call(handler, "PUT", { token: TOKEN_A, environment: "production", lines: ["NEL"] })).statusCode, 204);
+  assert.equal((await call(handler, "POST", { token: TOKEN_B, environment: "production", lines: ["NEL"] })).statusCode, 204);
+  assert.equal("watch" in ref.data[idA], false);
+  assert.equal(ref.data[idB].watch, true);
+
+  const h = harness({ subscribers: ref.data });
+  await h.run(alerts(nel()));
+  assert.equal(h.calls.length, 2);
+  const phone = h.calls.find((push) => push.token === TOKEN_A);
+  const watch = h.calls.find((push) => push.token === TOKEN_B);
+  assert.equal(phone.watch, false);
+  assert.equal(watch.watch, true);
+  assert.deepEqual(watch.payload, phone.payload);
+  assert.deepEqual(watch.headers, phone.headers);
+
+  assert.equal((await call(handler, "PUT", { token: TOKEN_B, environment: "production", lines: ["NEL"] })).statusCode, 204);
+  assert.equal("watch" in ref.data[idB], false);
+});
+
+test("APNs sends watch alerts on the watch app topic", async (t) => {
+  const requests = fakeHTTP2(t);
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256", privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+  const apns = new APNs({ key: privateKey, keyId: "KEYAW", teamId: "TEAMAW", topic: "sg.com.example.App.push-type.liveactivity" });
+  await apns.send({ token: "ab".repeat(32), environment: "sandbox", payload: { aps: {} }, priority: 10, pushType: "alert", watch: true });
+  apns.close();
+  assert.equal(requests[0].headers["apns-topic"], "sg.com.example.App.watchkitapp");
+  assert.equal(requests[0].headers["apns-push-type"], "alert");
 });
 
 test("a new disruption notifies subscribers of that line only", async () => {

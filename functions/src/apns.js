@@ -20,6 +20,7 @@ class APNs {
     this.teamId = teamId;
     this.topic = topic;
     this.alertTopic = topic.replace(/\.push-type\.liveactivity$/, "");
+    this.watchTopic = `${this.alertTopic}.watchkitapp`;
     this.sessions = {};
   }
 
@@ -47,14 +48,14 @@ class APNs {
     return session;
   }
 
-  send({ token, environment, payload, priority, pushType = "liveactivity", headers }) {
+  send({ token, environment, payload, priority, pushType = "liveactivity", headers, watch = false }) {
     const body = JSON.stringify(payload);
     return new Promise((resolve) => {
       const request = this.session(environment).request({
         ":method": "POST",
         ":path": `/3/device/${token}`,
         authorization: `bearer ${this.token()}`,
-        "apns-topic": pushType === "alert" ? this.alertTopic : this.topic,
+        "apns-topic": watch ? this.watchTopic : pushType === "alert" ? this.alertTopic : this.topic,
         "apns-push-type": pushType,
         "apns-priority": String(priority),
         "content-type": "application/json",
