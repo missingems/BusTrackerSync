@@ -118,7 +118,7 @@ function next(registration, service, now) {
 
 function stopArrivals(services, now) {
   return (services ?? [])
-    .flatMap((service) => arrivals(service).map(({ time }) => ({ service: service.ServiceNo, operatorCode: service.Operator || null, time })))
+    .flatMap((service) => arrivals(service).map(({ bus, time }) => ({ service: service.ServiceNo, operatorCode: service.Operator || null, load: bus.Load || null, time })))
     .filter(({ time }) => time >= now - DEPARTED_AFTER && time - now <= STOP_WINDOW)
     .sort((a, b) => a.time - b.time)
     .slice(0, STOP_BUSES);
@@ -126,12 +126,17 @@ function stopArrivals(services, now) {
 
 function stopState(list) {
   return {
-    arrivals: list.map(({ service, operatorCode, time }) => (operatorCode ? { service, operatorCode, time: appleDate(time) } : { service, time: appleDate(time) })),
+    arrivals: list.map(({ service, operatorCode, load, time }) => ({
+      service,
+      ...(operatorCode ? { operatorCode } : {}),
+      ...(load ? { load } : {}),
+      time: appleDate(time),
+    })),
   };
 }
 
 function storedArrivals(last) {
-  return Object.values(last ?? {}).map(({ service, operatorCode, time }) => ({ service, operatorCode: operatorCode ?? null, time }));
+  return Object.values(last ?? {}).map(({ service, operatorCode, load, time }) => ({ service, operatorCode: operatorCode ?? null, load: load ?? null, time }));
 }
 
 function nextStop(registration, services, now) {
@@ -152,6 +157,7 @@ function nextStop(registration, services, now) {
     || last.length !== list.length
     || list.some((entry, i) => entry.service !== last[i].service
       || entry.operatorCode !== last[i].operatorCode
+      || entry.load !== last[i].load
       || Math.abs(entry.time - last[i].time) >= STOP_SHIFT);
   const due = now - (lastPushAt ?? 0) >= REPUSH_EVERY;
   const shownChanged = (count) => last != null && lastPushAt != null

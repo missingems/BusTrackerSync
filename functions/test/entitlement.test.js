@@ -13,7 +13,9 @@ const transaction = (extra = {}) => ({
 test("an active Pro subscription is entitled", () => {
   assert.equal(entitled(transaction(), now), true);
   assert.equal(entitled(transaction({ productId: "sg.com.missingems.SGBusTime.pro.yearly" }), now), true);
-  assert.equal(PRO_PRODUCT_IDS.size, 2);
+  assert.equal(entitled(transaction({ productId: "sg.com.missingems.SGBusTime.pro.monthly.welcome" }), now), true);
+  assert.equal(entitled(transaction({ productId: "sg.com.missingems.SGBusTime.pro.yearly.welcome" }), now), true);
+  assert.equal(PRO_PRODUCT_IDS.size, 4);
 });
 
 test("expired, revoked, other products and other apps are not entitled", () => {

@@ -11,6 +11,7 @@ const { claim } = require("./owners");
 const { makeOpsHandler } = require("./ops");
 const { recordRun } = require("./stats");
 const { makeSubscriptionHandler, fetchServiceAlerts, tick } = require("./serviceAlerts");
+const { fetchForecast, refreshForecasts, makeForecastHandler } = require("./crowdForecast");
 
 initializeApp();
 
@@ -30,6 +31,7 @@ const owners = () => getDatabase().ref("liveActivityOwners");
 const pollStats = () => getDatabase().ref("liveActivityStats");
 const alertSubscribers = () => getDatabase().ref("serviceAlertSubscribers");
 const alertState = () => getDatabase().ref("serviceAlertState");
+const crowdForecasts = () => getDatabase().ref("crowdForecast");
 
 async function record(rounds, started, error) {
   try {
@@ -168,6 +170,28 @@ if (emulated) {
     } finally {
       apns.close();
     }
+  });
+}
+
+exports.crowdForecast = onRequest({ region: REGION, maxInstances: 10 }, makeForecastHandler({ ref: crowdForecasts() }));
+
+exports.pollCrowdForecast = onSchedule(
+  { region: REGION, schedule: "every 15 minutes", timeZone: "Asia/Singapore", timeoutSeconds: 300, maxInstances: 1, secrets: [LTA_ACCOUNT_KEY] },
+  async () => {
+    const result = await refreshForecasts({
+      ref: crowdForecasts(),
+      fetchBody: (line) => fetchForecast(line, LTA_ACCOUNT_KEY.value()),
+    });
+    if (result.fresh.length || result.failed.length) console.log(JSON.stringify(result));
+  },
+);
+
+if (emulated) {
+  exports.pollCrowdForecastNow = onRequest({ region: REGION, secrets: [LTA_ACCOUNT_KEY] }, async (request, response) => {
+    response.json(await refreshForecasts({
+      ref: crowdForecasts(),
+      fetchBody: (line) => fetchForecast(line, LTA_ACCOUNT_KEY.value()),
+    }));
   });
 }
 

@@ -8,6 +8,8 @@ const APP_APPLE_ID = 1487419506;
 const PRO_PRODUCT_IDS = new Set([
   "sg.com.missingems.SGBusTime.pro.monthly",
   "sg.com.missingems.SGBusTime.pro.yearly",
+  "sg.com.missingems.SGBusTime.pro.monthly.welcome",
+  "sg.com.missingems.SGBusTime.pro.yearly.welcome",
 ]);
 const MAX_LENGTH = 16_384;
 

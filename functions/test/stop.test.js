@@ -23,9 +23,9 @@ const board = [
 ];
 const pushed = (at, extra = {}) => ({
   last: [
-    { service: "15", operatorCode: "SBST", time: now + 130_000 },
-    { service: "43", operatorCode: "GAS", time: now + 300_000 },
-    { service: "15", operatorCode: "SBST", time: now + 900_000 },
+    { service: "15", operatorCode: "SBST", load: "SEA", time: now + 130_000 },
+    { service: "43", operatorCode: "GAS", load: "SEA", time: now + 300_000 },
+    { service: "15", operatorCode: "SBST", load: "SEA", time: now + 900_000 },
   ],
   lastPushAt: at,
   ...extra,
@@ -37,11 +37,24 @@ test("first poll pushes the next buses at the stop, soonest first, within 20 min
   assert.equal(result.urgent, true);
   assert.deepEqual(result.contentState, {
     arrivals: [
-      { service: "15", operatorCode: "SBST", time: appleDate(now + 130_000) },
-      { service: "43", operatorCode: "GAS", time: appleDate(now + 300_000) },
-      { service: "15", operatorCode: "SBST", time: appleDate(now + 900_000) },
+      { service: "15", operatorCode: "SBST", load: "SEA", time: appleDate(now + 130_000) },
+      { service: "43", operatorCode: "GAS", load: "SEA", time: appleDate(now + 300_000) },
+      { service: "15", operatorCode: "SBST", load: "SEA", time: appleDate(now + 900_000) },
     ],
   });
+});
+
+test("a crowd level change pushes, and a bus with no level sends none", () => {
+  const crowded = board.map((service) => service.ServiceNo === "15" ? { ...service, NextBus: { ...service.NextBus, Load: "LSD" } } : service);
+  assert.equal(nextStop(stop(pushed(now - 20_000)), crowded, now).action, "update");
+  const unknown = [{ ServiceNo: "15", Operator: "SBST", NextBus: { EstimatedArrival: iso(now + 130_000), Load: "" } }];
+  assert.deepEqual(nextStop(stop(), unknown, now).contentState.arrivals[0], { service: "15", operatorCode: "SBST", time: appleDate(now + 130_000) });
+});
+
+test("a registration stored before crowd levels pushes once with them", () => {
+  const old = pushed(now - 20_000);
+  old.last = old.last.map(({ load, ...rest }) => rest);
+  assert.equal(nextStop(stop(old), board, now).action, "update");
 });
 
 test("keeps at most five buses", () => {
@@ -64,7 +77,7 @@ test("small shifts wait, but the minutes shown changing pushes", () => {
 
 test("only the first two buses' minutes trigger a push", () => {
   const services = [{ ServiceNo: "15", NextBus: bus(now + 130_000) }, { ServiceNo: "43", NextBus: bus(now + 330_000) }, { ServiceNo: "62", NextBus: bus(now + 425_000) }];
-  const last = [{ service: "15", time: now + 130_000 }, { service: "43", time: now + 330_000 }, { service: "62", time: now + 425_000 }];
+  const last = [{ service: "15", load: "SEA", time: now + 130_000 }, { service: "43", load: "SEA", time: now + 330_000 }, { service: "62", load: "SEA", time: now + 425_000 }];
   assert.equal(nextStop(stop({ last, lastPushAt: now - 10_000 }), services, now + 10_000).action, "none");
 });
 

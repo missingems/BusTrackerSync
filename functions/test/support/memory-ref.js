@@ -43,6 +43,9 @@ function memoryRef(data) {
         set: async (value) => {
           ref.data[id] = structuredClone(value);
         },
+        update: async (values) => {
+          ref.data[id] = { ...(ref.data[id] ?? {}), ...structuredClone(values) };
+        },
         remove: async () => delete ref.data[id],
         transaction: async (update) => {
           await ref.beforeWrite?.(id);
