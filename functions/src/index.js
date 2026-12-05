@@ -5,13 +5,14 @@ const { onRequest } = require("firebase-functions/v2/https");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { defineSecret, defineString, defineInt } = require("firebase-functions/params");
 const { APNs, RecordingAPNs } = require("./apns");
-const { pollFor, pollRound } = require("./poller");
+const { pollFor, pollRound, fetchStop } = require("./poller");
 const { proOwner } = require("./entitlement");
 const { claim } = require("./owners");
 const { makeOpsHandler } = require("./ops");
 const { recordRun } = require("./stats");
 const { makeSubscriptionHandler, fetchServiceAlerts, tick } = require("./serviceAlerts");
 const { fetchForecast, refreshForecasts, makeForecastHandler } = require("./crowdForecast");
+const { makeStartHandler } = require("./watchStart");
 
 initializeApp();
 
@@ -32,6 +33,7 @@ const pollStats = () => getDatabase().ref("liveActivityStats");
 const alertSubscribers = () => getDatabase().ref("serviceAlertSubscribers");
 const alertState = () => getDatabase().ref("serviceAlertState");
 const crowdForecasts = () => getDatabase().ref("crowdForecast");
+const starters = () => getDatabase().ref("liveActivityStarters");
 
 async function record(rounds, started, error) {
   try {
@@ -194,6 +196,19 @@ if (emulated) {
     }));
   });
 }
+
+exports.liveActivityStart = onRequest(
+  { region: REGION, maxInstances: 5, secrets: [LTA_ACCOUNT_KEY, APNS_KEY] },
+  makeStartHandler({
+    starters,
+    owners,
+    activities,
+    proOwner,
+    fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
+    makeAPNs: () => makeAPNs(),
+    emulated,
+  }),
+);
 
 exports.ops = onRequest(
   { region: REGION, maxInstances: 2, cors: false, secrets: [OPS_SECRET, LTA_ACCOUNT_KEY] },

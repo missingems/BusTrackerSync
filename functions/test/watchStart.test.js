@@ -1,0 +1,142 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { memoryRef } = require("./support/memory-ref");
+const { makeStartHandler } = require("../src/watchStart");
+
+const NOW = Date.parse("2026-12-05T12:00:00+08:00");
+const STARTER = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const TOKEN = "ab".repeat(40);
+const bus = (seconds) => ({ EstimatedArrival: new Date(NOW + seconds * 1000).toISOString(), Load: "SEA", Type: "DD" });
+const board = [{ ServiceNo: "14", NextBus: bus(200), NextBus2: bus(800) }];
+const start = { starter: STARTER, action: "start", stopCode: "09037", service: "14", stopName: "Orchard Stn", road: "Orchard Blvd", operatorCode: "SBST", destination: "Bedok Int" };
+
+function fakeResponse() {
+  const response = { statusCode: 0, payload: undefined };
+  response.status = (code) => { response.statusCode = code; return response; };
+  response.json = (value) => { response.payload = value; return response; };
+  response.send = (value) => { response.payload = value; return response; };
+  response.end = () => response;
+  return response;
+}
+
+function setup({ services = board, owner = "owner1", push = { status: 200, reason: null } } = {}) {
+  const data = { starters: memoryRef({}), owners: memoryRef({}), activities: memoryRef({}) };
+  const sent = [];
+  const clock = { at: NOW };
+  const handler = makeStartHandler({
+    starters: () => data.starters,
+    owners: () => data.owners,
+    activities: () => data.activities,
+    proOwner: async (transaction) => (transaction === "pro" ? owner : null),
+    fetchStop: async () => {
+      if (services === null) throw new Error("down");
+      return services;
+    },
+    makeAPNs: () => ({ send: async (message) => { sent.push(message); return push; }, close() {} }),
+    now: () => clock.at,
+  });
+  const call = async (method, body, query) => {
+    const response = fakeResponse();
+    await handler({ method, body, query }, response);
+    return response;
+  };
+  return { data, sent, clock, call };
+}
+
+const register = (context) => context.call("PUT", { starter: STARTER, token: TOKEN, environment: "production", transaction: "pro" });
+
+test("registration needs Pro and a valid token", async () => {
+  const context = setup();
+  assert.equal((await context.call("PUT", { starter: STARTER, token: TOKEN, environment: "production", transaction: "free" })).statusCode, 403);
+  assert.equal((await context.call("PUT", { starter: STARTER, token: "xyz", environment: "production", transaction: "pro" })).statusCode, 400);
+  assert.equal((await context.call("PUT", { starter: "short", token: TOKEN, environment: "production", transaction: "pro" })).statusCode, 400);
+  assert.equal((await register(context)).statusCode, 204);
+  assert.equal(context.data.starters.data[STARTER].owner, "owner1");
+});
+
+test("losing Pro removes the starter", async () => {
+  const context = setup();
+  await register(context);
+  await context.call("PUT", { starter: STARTER, token: TOKEN, environment: "production", transaction: "free" });
+  assert.equal(context.data.starters.data[STARTER], undefined);
+});
+
+test("start sends a push the app's attributes and content state can decode", async () => {
+  const context = setup();
+  await register(context);
+  const response = await context.call("POST", start);
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.payload, { state: "started" });
+  const [message] = context.sent;
+  assert.equal(message.token, TOKEN);
+  assert.equal(message.environment, "production");
+  assert.equal(message.priority, 10);
+  const aps = message.payload.aps;
+  assert.equal(aps.event, "start");
+  assert.equal(aps["attributes-type"], "BusActivityAttributes");
+  assert.equal(aps["input-push-token"], 1);
+  assert.deepEqual(aps.attributes, { service: "14", stopCode: "09037", stopName: "Orchard Stn", road: "Orchard Blvd", remote: true, operatorCode: "SBST", destination: "Bedok Int" });
+  assert.equal(aps["content-state"].hasArrived, false);
+  assert.equal(aps["content-state"].since, NOW / 1000 - 978307200);
+  assert.equal(aps["content-state"].arrival, (NOW + 200_000) / 1000 - 978307200);
+  assert.equal(aps["content-state"].following, (NOW + 800_000) / 1000 - 978307200);
+  assert.ok(aps.alert.title && aps.alert.body);
+  assert.ok(aps["stale-date"] > aps.timestamp);
+});
+
+test("start is refused for unknown starters, bad input, no bus and repeats", async () => {
+  const context = setup();
+  assert.equal((await context.call("POST", start)).statusCode, 404);
+  await register(context);
+  assert.equal((await context.call("POST", { ...start, stopCode: "9037" })).statusCode, 400);
+  assert.equal((await context.call("POST", { ...start, stopName: "x".repeat(81) })).statusCode, 400);
+  assert.equal((await context.call("POST", { ...start, service: "99" })).statusCode, 409);
+  assert.equal(context.sent.length, 0);
+  assert.equal((await context.call("POST", start)).statusCode, 200);
+  assert.equal((await context.call("POST", start)).statusCode, 429);
+  context.clock.at += 16_000;
+  assert.equal((await context.call("POST", start)).statusCode, 200);
+  assert.equal(context.sent.length, 2);
+});
+
+test("an old registration no longer starts anything", async () => {
+  const context = setup();
+  await register(context);
+  context.clock.at += 46 * 24 * 3600 * 1000;
+  assert.equal((await context.call("POST", start)).statusCode, 404);
+  assert.equal(context.data.starters.data[STARTER], undefined);
+});
+
+test("a dead token removes the starter, other failures keep it", async () => {
+  const dead = setup({ push: { status: 410, reason: "Unregistered" } });
+  await register(dead);
+  assert.equal((await dead.call("POST", start)).statusCode, 404);
+  assert.equal(dead.data.starters.data[STARTER], undefined);
+  const flaky = setup({ push: { status: 503, reason: "ServiceUnavailable" } });
+  await register(flaky);
+  assert.equal((await flaky.call("POST", start)).statusCode, 502);
+  assert.ok(flaky.data.starters.data[STARTER]);
+  const down = setup({ services: null });
+  await register(down);
+  assert.equal((await down.call("POST", start)).statusCode, 502);
+});
+
+test("stop marks the owner's activity as replaced", async () => {
+  const context = setup();
+  await register(context);
+  context.data.owners.data.owner1 = "activity-1";
+  context.data.activities.data["activity-1"] = { token: "t", nextPollAt: 5 };
+  const response = await context.call("POST", { starter: STARTER, action: "stop" });
+  assert.deepEqual(response.payload, { state: "stopped" });
+  assert.equal(context.data.activities.data["activity-1"].replaced, NOW);
+  assert.equal(context.data.activities.data["activity-1"].nextPollAt, null);
+  delete context.data.owners.data.owner1;
+  assert.deepEqual((await context.call("POST", { starter: STARTER, action: "stop" })).payload, { state: "none" });
+});
+
+test("delete forgets the starter", async () => {
+  const context = setup();
+  await register(context);
+  assert.equal((await context.call("DELETE", null, { starter: STARTER })).statusCode, 204);
+  assert.equal(context.data.starters.data[STARTER], undefined);
+});

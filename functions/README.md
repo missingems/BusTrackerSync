@@ -11,6 +11,12 @@ These Cloud Functions keep SGBusTime's bus Live Activity up to date after the ap
 - **`pollLiveActivities`** (scheduled every minute)
   - Polls at 0, 20 and 40 s inside each run. Cloud Scheduler can't fire more often than once a minute.
   - Returns straight away when there are no registrations.
+- **`liveActivityStart`** (HTTPS): lets the Apple Watch start a bus Live Activity on the iPhone while the iPhone app is closed.
+  - `PUT {starter, token, environment, transaction}`: the iPhone app registers its push-to-start token under `starter`, a random id it also hands to its watch. Needs Pro. Stored at `/liveActivityStarters/{starter}`, outside `/liveActivities`.
+  - `POST {starter, action: "start", stopCode, service, stopName, road, operatorCode?, destination?}`: reads LTA once and sends an `event: start` push with the same content state the poller would send. 409 when the service has no bus, 429 within 15 s of the last start, 404 for an unknown, expired (45 days) or dead starter.
+  - `POST {starter, action: "stop"}`: marks the owner's current activity as replaced, so the poller ends it.
+  - `DELETE ?starter=` forgets the starter.
+  - The started activity gets updates only after the app, woken by the system, registers its update token with `liveActivity` as usual.
 - **`pollNow`** (emulator only): runs one round when you call it, and records its stats like a scheduled run.
 - **`serviceAlerts`** and **`pollServiceAlerts`**: train service-alert pushes. See [Service alerts](#service-alerts).
 - **`pollServiceAlertsNow`** (emulator only): runs one service-alert tick. A `POST` body shaped like LTA's `TrainServiceAlerts` response is used instead of calling LTA, and `?at=<unix ms>` sets the clock.
