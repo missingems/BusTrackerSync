@@ -49,7 +49,7 @@ class APNs {
     return session;
   }
 
-  send({ token, environment, payload, priority, pushType = "liveactivity", headers, watch = false }) {
+  send({ token, environment, payload, priority, pushType = "liveactivity", headers, watch = false, timeout }) {
     const body = JSON.stringify(payload);
     return new Promise((resolve) => {
       const request = this.session(environment).request({
@@ -79,6 +79,12 @@ class APNs {
         resolve({ status, reason });
       });
       request.on("error", (error) => resolve({ status: 0, reason: error.message }));
+      if (timeout) {
+        request.setTimeout(timeout, () => {
+          request.close(http2.constants.NGHTTP2_CANCEL);
+          resolve({ status: 0, reason: "timeout" });
+        });
+      }
       request.end(body);
     });
   }

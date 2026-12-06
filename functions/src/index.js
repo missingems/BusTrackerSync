@@ -71,8 +71,7 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
   const stop = request.body?.kind === "stop";
   const valid = ID.test(id ?? "") && TOKEN.test(token ?? "") && STOP.test(stopCode ?? "") && ["sandbox", "production"].includes(environment)
     && (stop ? Number.isFinite(expires) : SERVICE.test(service ?? "") && Number.isFinite(tracked) && Number.isFinite(since));
-  const alerts = stop ? null : alertFields(request.body);
-  if (!valid || (!stop && !alerts)) return response.status(400).send("bad registration");
+  if (!valid) return response.status(400).send("bad registration");
   const owner = emulated ? null : await proOwner(transaction);
   if (!emulated && !owner) return response.status(403).send("not pro");
   if (owner) await claim(owners(), activities(), owner, id);
@@ -97,7 +96,7 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
     environment,
     tracked: existing?.last && existing.token === token ? existing.tracked : Math.round(tracked * 1000),
     since: Math.round(since * 1000),
-    ...alerts,
+    ...alertFields(request.body),
     createdAt,
     updatedAt: now,
     replaced: null,

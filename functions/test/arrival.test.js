@@ -116,14 +116,41 @@ test("alertLimit 1 and 2 cap the alerts, and an oversized limit still means 3", 
   assert.deepEqual(firedWith(9), [1, 2, 3, null]);
 });
 
-test("two buses bunched within two minutes give one alert", () => {
+test("two buses on the board together give one alert until the first has left", () => {
+  const board = { NextBus: bus(now + 40_000), NextBus2: bus(now + 130_000) };
   const results = drive(registration(), [
-    [now, { NextBus: bus(now + 40_000), NextBus2: bus(now + 130_000) }],
-    [now + 60_000, { NextBus: bus(now + 40_000), NextBus2: bus(now + 130_000) }],
+    [now, board],
+    [now + 30_000, board],
+    [now + 60_000, board],
     [now + 100_000, { NextBus: bus(now + 130_000) }],
     [now + 140_000, { NextBus: bus(now + 130_000) }],
   ]);
-  assert.deepEqual(fired(results), [1, null, null, null]);
+  assert.deepEqual(fired(results), [1, null, null, 2, null]);
+});
+
+test("a two minute headway gives each bus its own alert, up to the limit", () => {
+  const headway = (limit) => {
+    let current = registration(limit ? { alertLimit: limit } : {});
+    const out = [];
+    for (let at = now; at <= now + 560_000; at += 20_000) {
+      const board = [40_000, 160_000, 280_000, 400_000, 520_000, 640_000].filter((offset) => now + offset >= at - 30_000).slice(0, 2).map((offset) => bus(now + offset));
+      const result = arrivalAlert(current, { NextBus: board[0], NextBus2: board[1] }, at);
+      current = { ...current, alerts: result.alerts };
+      if (result.fire) out.push([result.fire.n, result.fire.time - now]);
+    }
+    return out;
+  };
+  assert.deepEqual(headway(), [[1, 40_000], [2, 160_000], [3, 280_000]]);
+  assert.deepEqual(headway(2), [[1, 40_000], [2, 160_000]]);
+});
+
+test("a bus listed again after the followed one has left is a different bus", () => {
+  const results = drive(registration(), [
+    [now, { NextBus: bus(now + 40_000) }],
+    [now + 75_000, { NextBus: bus(now + 140_000) }],
+    [now + 90_000, { NextBus: bus(now + 140_000) }],
+  ]);
+  assert.deepEqual(fired(results), [1, null, 2]);
 });
 
 test("a bus that vanishes from the list frees the follow slot after it has left", () => {
@@ -187,19 +214,21 @@ test("collapse id stays within 64 bytes for the longest activity id, and expiry 
   assert.equal(headers["apns-expiration"], String(now / 1000 + 180));
 });
 
-test("alert fields are validated", () => {
+test("alert fields are validated, and a bad one is dropped instead of rejecting", () => {
   assert.deepEqual(alertFields({}), { alertToken: null, stopName: null, alertLimit: null });
+  assert.deepEqual(alertFields(undefined), { alertToken: null, stopName: null, alertLimit: null });
   assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, stopName: "  Orchard Stn ", alertLimit: 2 }), { alertToken: ALERT_TOKEN, stopName: "Orchard Stn", alertLimit: 2 });
   assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN }), { alertToken: ALERT_TOKEN, stopName: null, alertLimit: null });
   assert.deepEqual(alertFields({ alertToken: null, alertLimit: 2 }), { alertToken: null, stopName: null, alertLimit: null });
-  assert.equal(alertFields({ alertToken: "xyz" }), null);
-  assert.equal(alertFields({ alertToken: "AB".repeat(40) }), null);
-  assert.equal(alertFields({ alertToken: "ab".repeat(81) }), null);
-  assert.equal(alertFields({ alertToken: 12 }), null);
-  assert.equal(alertFields({ stopName: "x".repeat(81) }), null);
-  assert.equal(alertFields({ stopName: 5 }), null);
+  for (const bad of ["xyz", "AB".repeat(40), "ab".repeat(101), "ab".repeat(31), 12, {}]) assert.equal(alertFields({ alertToken: bad, alertLimit: 2 }).alertToken, null);
+  assert.equal(alertFields({ alertToken: "ab".repeat(32) }).alertToken, "ab".repeat(32));
+  assert.equal(alertFields({ alertToken: "ab".repeat(100) }).alertToken, "ab".repeat(100));
+  assert.equal(alertFields({ alertToken: "xyz", alertLimit: 2 }).alertLimit, null);
+  assert.equal(alertFields({ stopName: "x".repeat(200) }).stopName, "x".repeat(80));
+  assert.equal(alertFields({ stopName: `  ${"y".repeat(79)}  z` }).stopName, "y".repeat(79));
+  assert.equal(alertFields({ stopName: 5 }).stopName, null);
   assert.equal(alertFields({ stopName: "   " }).stopName, null);
-  for (const bad of [0, 4, -1, 1.5, "2", true]) assert.equal(alertFields({ alertToken: ALERT_TOKEN, alertLimit: bad }), null);
+  for (const bad of [0, 4, -1, 1.5, "2", true]) assert.equal(alertFields({ alertToken: ALERT_TOKEN, alertLimit: bad }).alertLimit, null);
   for (const good of [1, 2, 3]) assert.equal(alertFields({ alertToken: ALERT_TOKEN, alertLimit: good }).alertLimit, good);
 });
 
@@ -338,4 +367,61 @@ test("alertLimit 1 stops after one alert across polls", async () => {
   await poll(data, [{ ServiceNo: "15", NextBus: bus(later + 30_000) }], recorder(sent), later);
   assert.equal(kinds(sent).filter((kind) => kind === "alert").length, 1);
   assert.equal(data.a.alerts.count, 1);
+});
+
+test("two overlapping rounds cannot both send: a changed alert state aborts the commit", async () => {
+  const data = { a: registration() };
+  const sent = [];
+  const ref = memoryRef(data);
+  let once = true;
+  ref.beforeWrite = () => {
+    if (!once) return;
+    once = false;
+    data.a.alerts = { count: 1, follow: now + 40_000 };
+  };
+  const stats = await pollRound({ ref, accountKey: "k", apns: recorder(sent), fetcher: async () => arriving, now: () => now, log: {} });
+  assert.equal(kinds(sent).filter((kind) => kind === "alert").length, 0);
+  assert.equal(stats.alerts, 0);
+  assert.deepEqual(data.a.alerts, { count: 1, follow: now + 40_000 });
+});
+
+test("a node that is gone when the alert commits gets no alert and is not recreated", async () => {
+  const data = { a: registration() };
+  const sent = [];
+  const ref = memoryRef(data);
+  let once = true;
+  ref.beforeWrite = (id) => {
+    if (!once) return;
+    once = false;
+    delete data[id];
+  };
+  const stats = await pollRound({ ref, accountKey: "k", apns: recorder(sent), fetcher: async () => arriving, now: () => now, log: {} });
+  assert.equal(kinds(sent).filter((kind) => kind === "alert").length, 0);
+  assert.equal(stats.alerts, 0);
+  assert.equal(data.a, undefined);
+});
+
+test("the Live Activity push is sent before the alert", async () => {
+  const data = { a: registration() };
+  const sent = [];
+  await poll(data, arriving, recorder(sent));
+  assert.deepEqual(kinds(sent), ["liveactivity", "alert"]);
+});
+
+test("a stalled alert send times out without holding back the Live Activity push", async () => {
+  const data = { a: registration() };
+  const sent = [];
+  const apns = {
+    send: async (push) => {
+      sent.push(push);
+      return push.pushType === "alert" ? new Promise(() => {}) : { status: 200 };
+    },
+  };
+  const stats = await pollRound({ ref: memoryRef(data), accountKey: "k", apns, fetcher: async () => arriving, alertTimeout: 30, now: () => now, log: {} });
+  assert.deepEqual(kinds(sent), ["liveactivity", "alert"]);
+  assert.equal(stats.updates, 1);
+  assert.equal(stats.alerts, 0);
+  assert.equal(stats.alertFailures, 1);
+  assert.ok(data.a.last, "the Live Activity state was saved");
+  assert.deepEqual(data.a.alerts, { count: 1, follow: now + 40_000 });
 });

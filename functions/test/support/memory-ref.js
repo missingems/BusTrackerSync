@@ -2,6 +2,10 @@ function snapshot(entries) {
   return { val: () => (entries.length ? structuredClone(Object.fromEntries(entries)) : null) };
 }
 
+function view(value) {
+  return { val: () => (value === undefined ? null : structuredClone(value)), exists: () => value !== undefined };
+}
+
 function query(ref, key, filter = () => true, limit = Infinity) {
   const rank = (value) => (value == null ? -Infinity : value);
   return {
@@ -50,9 +54,10 @@ function memoryRef(data) {
         transaction: async (update) => {
           await ref.beforeWrite?.(id);
           const result = update(ref.data[id] ? structuredClone(ref.data[id]) : null);
-          if (result === undefined) return;
+          if (result === undefined) return { committed: false, snapshot: view(ref.data[id]) };
           if (result === null) delete ref.data[id];
           else ref.data[id] = result;
+          return { committed: true, snapshot: view(ref.data[id]) };
         },
       };
     },

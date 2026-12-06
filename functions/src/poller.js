@@ -4,6 +4,7 @@ const { payloadFor, arrivalPayload, arrivalHeaders, isGone } = require("./apns")
 const LTA_URL = "https://datamall2.mytransport.sg/ltaodataservice/v3/BusArrival";
 const LTA_CONCURRENCY = 24;
 const END_ATTEMPTS = 3;
+const ALERT_TIMEOUT = 5000;
 const REQUIRED = {
   bus: ["token", "service", "stopCode", "environment", "tracked", "since", "createdAt"],
   stop: ["token", "stopCode", "environment", "expires", "createdAt"],
@@ -29,30 +30,52 @@ async function inPool(items, size, work) {
   await Promise.all(workers);
 }
 
-function patch(ref, id, token, values) {
+function patch(ref, id, token, values, guard) {
   return ref.child(id).transaction((current) => {
     if (current === null) return null;
-    if (current.token !== token) return;
+    if (current.token !== token || (guard && !guard(current))) return;
     return values === null ? null : { ...current, ...values };
   });
 }
 
-async function sendArrivalAlert({ ref, id, registration, service, at, apns, stats, log }) {
+const sameAlerts = (registration) => (current) =>
+  (current.alerts?.count ?? null) === (registration.alerts?.count ?? null)
+  && (current.alerts?.follow ?? null) === (registration.alerts?.follow ?? null);
+
+function within(promise, ms) {
+  let timer;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms`)), ms);
+  });
+  return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
+}
+
+async function commitArrivalAlert({ ref, id, registration, service, at, stats, log }) {
   try {
     const { alerts, fire, changed } = arrivalAlert(registration, service, at);
-    if (!changed && !fire) return;
-    const saved = await patch(ref, id, registration.token, { alerts });
-    if (saved?.committed === false) return;
-    if (!fire) return;
-    const response = await apns.send({
+    if (!changed && !fire) return null;
+    const saved = await patch(ref, id, registration.token, { alerts }, sameAlerts(registration));
+    if (!saved?.committed || !saved.snapshot?.exists()) return null;
+    return fire;
+  } catch (error) {
+    stats.alertFailures += 1;
+    log.warn?.(`Arrival alert for ${id} failed: ${error.message}`);
+    return null;
+  }
+}
+
+async function sendArrivalAlert({ ref, id, registration, service, fire, at, apns, stats, log, timeout }) {
+  try {
+    const response = await within(apns.send({
       token: registration.alertToken,
       environment: registration.environment,
       pushType: "alert",
       priority: 10,
       headers: arrivalHeaders({ id, fire, now: at }),
       payload: arrivalPayload({ registration, id, fire, operator: service?.Operator }),
+      timeout,
       id,
-    });
+    }), timeout);
     log.info?.(`APNs ${response.status} ${response.reason ?? ""} arrival ${id} ${registration.service}@${registration.stopCode} n=${fire.n}`);
     if (response.status === 200) {
       stats.alerts += 1;
@@ -66,7 +89,7 @@ async function sendArrivalAlert({ ref, id, registration, service, at, apns, stat
   }
 }
 
-async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, now = () => Date.now(), log = console }) {
+async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTimeout = ALERT_TIMEOUT, now = () => Date.now(), log = console }) {
   const started = now();
   const byPoll = ref.orderByChild("nextPollAt");
   const [dueSnapshot, upcomingSnapshot] = await Promise.all([
@@ -110,51 +133,56 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, now = () 
       const stop = registration.kind === "stop";
       const service = stop ? null : services.find((candidate) => candidate.ServiceNo === registration.service);
       const result = stop ? nextStop(registration, services, at) : next(registration, service, at);
-      if (!stop && result.action !== "end") await sendArrivalAlert({ ref, id, registration, service, at, apns, stats, log });
-      const nextPollAt = result.nextPollAt > at ? result.nextPollAt : null;
-      if (result.action === "none") {
-        due(nextPollAt ?? at);
-        if (stop) {
-          if (nextPollAt !== (registration.nextPollAt ?? null)) await patch(ref, id, registration.token, { nextPollAt });
-        } else if (result.tracked && (nextPollAt || registration.nextPollAt || result.tracked !== registration.tracked)) {
-          await patch(ref, id, registration.token, { tracked: result.tracked, nextPollAt });
+      const fire = !stop && result.action !== "end" ? await commitArrivalAlert({ ref, id, registration, service, at, stats, log }) : null;
+      const alert = fire && Promise.resolve().then(() => sendArrivalAlert({ ref, id, registration, service, fire, at, apns, stats, log, timeout: alertTimeout }));
+      try {
+        const nextPollAt = result.nextPollAt > at ? result.nextPollAt : null;
+        if (result.action === "none") {
+          due(nextPollAt ?? at);
+          if (stop) {
+            if (nextPollAt !== (registration.nextPollAt ?? null)) await patch(ref, id, registration.token, { nextPollAt });
+          } else if (result.tracked && (nextPollAt || registration.nextPollAt || result.tracked !== registration.tracked)) {
+            await patch(ref, id, registration.token, { tracked: result.tracked, nextPollAt });
+          }
+          return;
         }
-        return;
-      }
 
-      const response = await apns.send({
-        token: registration.token,
-        environment: registration.environment,
-        payload: payloadFor(result, at),
-        priority: result.action === "end" || result.urgent ? 10 : 5,
-        id,
-      });
+        const response = await apns.send({
+          token: registration.token,
+          environment: registration.environment,
+          payload: payloadFor(result, at),
+          priority: result.action === "end" || result.urgent ? 10 : 5,
+          id,
+        });
 
-      log.info?.(`APNs ${response.status} ${response.reason ?? ""} ${result.action} ${id} ${registration.service ?? "stop"}@${registration.stopCode} ${registration.environment}`);
-      if (isGone(response)) {
-        stats.removed += 1;
-        await patch(ref, id, registration.token, null);
-        return;
-      }
-      if (response.status !== 200) {
-        stats.failures += 1;
-        log.warn?.(`APNs ${response.status} ${response.reason} for ${id}`);
-        due(at);
-        const attempts = (registration.endAttempts ?? 0) + 1;
+        log.info?.(`APNs ${response.status} ${response.reason ?? ""} ${result.action} ${id} ${registration.service ?? "stop"}@${registration.stopCode} ${registration.environment}`);
+        if (isGone(response)) {
+          stats.removed += 1;
+          await patch(ref, id, registration.token, null);
+          return;
+        }
+        if (response.status !== 200) {
+          stats.failures += 1;
+          log.warn?.(`APNs ${response.status} ${response.reason} for ${id}`);
+          due(at);
+          const attempts = (registration.endAttempts ?? 0) + 1;
+          if (result.action === "end") {
+            await patch(ref, id, registration.token, attempts >= END_ATTEMPTS ? null : { endAttempts: attempts });
+          }
+          return;
+        }
         if (result.action === "end") {
-          await patch(ref, id, registration.token, attempts >= END_ATTEMPTS ? null : { endAttempts: attempts });
+          stats.ends += 1;
+          await patch(ref, id, registration.token, null);
+          return;
         }
-        return;
+        stats.updates += 1;
+        due(nextPollAt ?? at);
+        const saved = stop ? { last: result.last } : { tracked: result.tracked, last: result.last };
+        await patch(ref, id, registration.token, { ...saved, lastPushAt: at, nextPollAt });
+      } finally {
+        await alert;
       }
-      if (result.action === "end") {
-        stats.ends += 1;
-        await patch(ref, id, registration.token, null);
-        return;
-      }
-      stats.updates += 1;
-      due(nextPollAt ?? at);
-      const saved = stop ? { last: result.last } : { tracked: result.tracked, last: result.last };
-      await patch(ref, id, registration.token, { ...saved, lastPushAt: at, nextPollAt });
     }));
   });
   return { ...stats, registrations: Object.keys(registrations).length + upcoming.length, soonest: Number.isFinite(soonest) ? soonest : null };

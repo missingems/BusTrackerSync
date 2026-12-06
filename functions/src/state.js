@@ -133,12 +133,12 @@ function arrivalAlert(registration, service, now) {
   const before = kept ?? { count: 0, follow: null };
   let follow = before.follow ?? null;
 
+  if (follow != null && now > follow + DEPARTED_AFTER) follow = null;
   if (follow != null) {
     const near = list
       .filter(({ time }) => Math.abs(time - follow) <= FOLLOW)
       .sort((a, b) => Math.abs(a.time - follow) - Math.abs(b.time - follow))[0];
     if (near) follow = near.time;
-    else if (now > follow + DEPARTED_AFTER) follow = null;
   }
 
   const first = list[0];
