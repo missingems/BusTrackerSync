@@ -40,7 +40,8 @@ function patch(ref, id, token, values, guard) {
 
 const sameAlerts = (registration) => (current) =>
   (current.alerts?.count ?? null) === (registration.alerts?.count ?? null)
-  && (current.alerts?.follow ?? null) === (registration.alerts?.follow ?? null);
+  && (current.alerts?.follow ?? null) === (registration.alerts?.follow ?? null)
+  && (current.alerts?.soon === true) === (registration.alerts?.soon === true);
 
 function within(promise, ms) {
   let timer;
@@ -72,11 +73,11 @@ async function sendArrivalAlert({ ref, id, registration, service, fire, at, apns
       pushType: "alert",
       priority: 10,
       headers: arrivalHeaders({ id, fire, now: at }),
-      payload: arrivalPayload({ registration, id, fire, operator: service?.Operator }),
+      payload: arrivalPayload({ registration, id, fire, operator: service?.Operator, now: at }),
       timeout,
       id,
     }), timeout);
-    log.info?.(`APNs ${response.status} ${response.reason ?? ""} arrival ${id} ${registration.service}@${registration.stopCode} n=${fire.n}`);
+    log.info?.(`APNs ${response.status} ${response.reason ?? ""} arrival ${id} ${registration.service}@${registration.stopCode} n=${fire.n} ${fire.stage ?? "arr"}`);
     if (response.status === 200) {
       stats.alerts += 1;
       return;

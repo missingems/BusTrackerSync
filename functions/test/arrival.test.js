@@ -192,6 +192,7 @@ test("the alert payload carries loc keys, category, time-sensitive level and the
       visit: 1,
       destination: "10009",
       n: 2,
+      stage: "arr",
     },
   });
 });
@@ -215,11 +216,11 @@ test("collapse id stays within 64 bytes for the longest activity id, and expiry 
 });
 
 test("alert fields are validated, and a bad one is dropped instead of rejecting", () => {
-  assert.deepEqual(alertFields({}), { alertToken: null, stopName: null, alertLimit: null });
-  assert.deepEqual(alertFields(undefined), { alertToken: null, stopName: null, alertLimit: null });
-  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, stopName: "  Orchard Stn ", alertLimit: 2 }), { alertToken: ALERT_TOKEN, stopName: "Orchard Stn", alertLimit: 2 });
-  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN }), { alertToken: ALERT_TOKEN, stopName: null, alertLimit: null });
-  assert.deepEqual(alertFields({ alertToken: null, alertLimit: 2 }), { alertToken: null, stopName: null, alertLimit: null });
+  assert.deepEqual(alertFields({}), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null });
+  assert.deepEqual(alertFields(undefined), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null });
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, stopName: "  Orchard Stn ", alertLimit: 2 }), { alertToken: ALERT_TOKEN, stopName: "Orchard Stn", alertLimit: 2, alertSoon: null });
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN }), { alertToken: ALERT_TOKEN, stopName: null, alertLimit: null, alertSoon: null });
+  assert.deepEqual(alertFields({ alertToken: null, alertLimit: 2 }), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null });
   for (const bad of ["xyz", "AB".repeat(40), "ab".repeat(101), "ab".repeat(31), 12, {}]) assert.equal(alertFields({ alertToken: bad, alertLimit: 2 }).alertToken, null);
   assert.equal(alertFields({ alertToken: "ab".repeat(32) }).alertToken, "ab".repeat(32));
   assert.equal(alertFields({ alertToken: "ab".repeat(100) }).alertToken, "ab".repeat(100));
@@ -424,4 +425,98 @@ test("a stalled alert send times out without holding back the Live Activity push
   assert.equal(stats.alertFailures, 1);
   assert.ok(data.a.last, "the Live Activity state was saved");
   assert.deepEqual(data.a.alerts, { count: 1, follow: now + 40_000 });
+});
+
+const stages = (results) => results.map((result) => (result.fire ? `${result.fire.stage}${result.fire.n}` : null));
+const early = (extra = {}) => registration({ alertSoon: true, ...extra });
+
+test("with alertSoon a bus fires once inside three minutes and once at Arr, as one counted bus", () => {
+  const eta = now + 400_000;
+  const results = drive(early(), [
+    [now, { NextBus: bus(eta) }],
+    [eta - 170_000, { NextBus: bus(eta) }],
+    [eta - 120_000, { NextBus: bus(eta) }],
+    [eta - 50_000, { NextBus: bus(eta) }],
+    [eta - 20_000, { NextBus: bus(eta) }],
+  ]);
+  assert.deepEqual(stages(results), [null, "soon1", null, "arr1", null]);
+  assert.deepEqual(results[1].alerts, { count: 1, follow: eta, soon: true });
+  assert.deepEqual(results[3].alerts, { count: 1, follow: eta });
+});
+
+test("without alertSoon nothing fires before Arr", () => {
+  const eta = now + 400_000;
+  const results = drive(registration(), [[eta - 170_000, { NextBus: bus(eta) }], [eta - 50_000, { NextBus: bus(eta) }]]);
+  assert.deepEqual(stages(results), [null, "arr1"]);
+});
+
+test("tracking that starts inside the three minute window skips the early alert and still sends Arr", () => {
+  const eta = now + 150_000;
+  const results = drive(early({ since: now - 5_000 }), [[now, { NextBus: bus(eta) }], [eta - 40_000, { NextBus: bus(eta) }], [eta - 20_000, { NextBus: bus(eta) }]]);
+  assert.deepEqual(stages(results), [null, "arr1", null]);
+});
+
+test("a bus that jumps straight to Arr sends only the Arr alert", () => {
+  const eta = now + 400_000;
+  const results = drive(early(), [[now, { NextBus: bus(eta) }], [eta - 30_000, { NextBus: bus(eta) }], [eta - 10_000, { NextBus: bus(eta) }]]);
+  assert.deepEqual(stages(results), [null, "arr1", null]);
+});
+
+test("an estimate that drifts back out after the early alert does not fire it again", () => {
+  const eta = now + 400_000;
+  const results = drive(early(), [
+    [now, { NextBus: bus(eta) }],
+    [eta - 170_000, { NextBus: bus(eta) }],
+    [eta - 150_000, { NextBus: bus(eta + 60_000) }],
+    [eta - 100_000, { NextBus: bus(eta + 60_000) }],
+    [eta + 20_000, { NextBus: bus(eta + 60_000) }],
+  ]);
+  assert.deepEqual(stages(results), [null, "soon1", null, null, "arr1"]);
+});
+
+test("a bus that leaves the feed after the early alert sends no Arr, and the next bus is number 2", () => {
+  const eta = now + 400_000;
+  const later = eta + 600_000;
+  const results = drive(early(), [
+    [now, { NextBus: bus(eta) }],
+    [eta - 170_000, { NextBus: bus(eta) }],
+    [eta - 40_000, { NextBus: bus(later) }],
+    [eta + 40_000, { NextBus: bus(later) }],
+    [later - 170_000, { NextBus: bus(later) }],
+    [later - 30_000, { NextBus: bus(later) }],
+  ]);
+  assert.deepEqual(stages(results), [null, "soon1", null, null, "soon2", "arr2"]);
+});
+
+test("the early alert uses its own loc key with minutes, its own collapse id and expires by the arrival", () => {
+  const eta = now + 170_000;
+  const soon = { bus: bus(eta), time: eta, n: 1, stage: "soon" };
+  const payload = arrivalPayload({ registration: registration(), id: "abc-12345678", fire: soon, operator: "SBST", now });
+  assert.equal(payload.aps.alert["title-loc-key"], "ArrivalSoonTitle");
+  assert.deepEqual(payload.aps.alert["title-loc-args"], ["15", "2"]);
+  assert.equal(payload.arrival.stage, "soon");
+  const headers = arrivalHeaders({ id: "abc-12345678", fire: soon, now });
+  assert.ok(headers["apns-collapse-id"].startsWith("soon-"));
+  assert.equal(headers["apns-expiration"], String(eta / 1000));
+  assert.notEqual(headers["apns-collapse-id"], arrivalHeaders({ id: "abc-12345678", fire: { ...soon, stage: "arr" }, now })["apns-collapse-id"]);
+});
+
+test("alertSoon is kept only as true with a valid token", () => {
+  assert.equal(alertFields({ alertToken: ALERT_TOKEN, alertSoon: true }).alertSoon, true);
+  for (const bad of [false, 1, "true", null]) assert.equal(alertFields({ alertToken: ALERT_TOKEN, alertSoon: bad }).alertSoon, null);
+  assert.equal(alertFields({ alertSoon: true }).alertSoon, null);
+});
+
+test("poller sends the early alert, then Arr, and overlapping rounds cannot double send either", async () => {
+  const eta = now + 170_000;
+  const board = [{ ServiceNo: "15", Operator: "SBST", NextBus: bus(eta, { Latitude: "1.3", Longitude: "103.8" }) }];
+  const data = { a: early({ tracked: eta }) };
+  const sent = [];
+  await poll(data, board, recorder(sent));
+  await poll(data, board, recorder(sent), now + 5_000);
+  await poll(data, board, recorder(sent), eta - 40_000);
+  await poll(data, board, recorder(sent), eta - 30_000);
+  const alerts = sent.filter((push) => push.pushType === "alert").map((push) => push.payload.arrival.stage);
+  assert.deepEqual(alerts, ["soon", "arr"]);
+  assert.deepEqual(data.a.alerts, { count: 1, follow: eta });
 });

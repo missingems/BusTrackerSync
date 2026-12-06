@@ -121,7 +121,7 @@ function payloadFor(result, now) {
 
 const ALERT_LIFETIME = 180;
 
-function arrivalPayload({ registration, id, fire, operator }) {
+function arrivalPayload({ registration, id, fire, operator, now }) {
   const { service, stopCode } = registration;
   const stopName = registration.stopName || null;
   const bus = fire.bus ?? {};
@@ -139,12 +139,15 @@ function arrivalPayload({ registration, id, fire, operator }) {
     visit: Number.isFinite(visit) ? visit : null,
     destination: /^\d{5}$/.test(bus.DestinationCode ?? "") ? bus.DestinationCode : null,
     n: fire.n,
+    stage: fire.stage === "soon" ? "soon" : "arr",
   };
+  const soon = fire.stage === "soon";
+  const minutes = String(Math.max(1, Math.floor((fire.time - (now ?? fire.time)) / 60_000)));
   return {
     aps: {
       alert: {
-        "title-loc-key": "ArrivalAlertTitle",
-        "title-loc-args": [service],
+        "title-loc-key": soon ? "ArrivalSoonTitle" : "ArrivalAlertTitle",
+        "title-loc-args": soon ? [service, minutes] : [service],
         "loc-key": stopName ? "ArrivalAlertBody" : "ArrivalAlertBodyCode",
         "loc-args": [stopName ?? stopCode],
       },
@@ -160,8 +163,8 @@ function arrivalPayload({ registration, id, fire, operator }) {
 function arrivalHeaders({ id, fire, now }) {
   const digest = crypto.createHash("sha256").update(id).digest("hex").slice(0, 16);
   return {
-    "apns-expiration": String(Math.floor(now / 1000) + ALERT_LIFETIME),
-    "apns-collapse-id": `arr-${digest}-${fire.n}`,
+    "apns-expiration": String(fire.stage === "soon" ? Math.min(Math.floor(now / 1000) + ALERT_LIFETIME, Math.max(Math.ceil(fire.time / 1000), Math.floor(now / 1000) + 30)) : Math.floor(now / 1000) + ALERT_LIFETIME),
+    "apns-collapse-id": `${fire.stage === "soon" ? "soon" : "arr"}-${digest}-${fire.n}`,
   };
 }
 

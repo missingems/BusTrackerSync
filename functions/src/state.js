@@ -15,6 +15,7 @@ const BLANK_TOLERANCE = 90_000;
 const STOP_SHIFT = 30_000;
 const ALERT_LIMIT = 3;
 const ARRIVING = 60_000;
+const SOON = 180_000;
 const FOLLOW = 120_000;
 
 function staleDate(now) {
@@ -132,30 +133,52 @@ function arrivalAlert(registration, service, now) {
   const list = arrivals(service).filter(({ time }) => time >= now - DEPARTED_AFTER);
   const before = kept ?? { count: 0, follow: null };
   let follow = before.follow ?? null;
+  let soon = before.soon === true;
 
-  if (follow != null && now > follow + DEPARTED_AFTER) follow = null;
+  if (follow != null && now > follow + DEPARTED_AFTER) {
+    follow = null;
+    soon = false;
+  }
+  let followed = null;
   if (follow != null) {
     const near = list
       .filter(({ time }) => Math.abs(time - follow) <= FOLLOW)
       .sort((a, b) => Math.abs(a.time - follow) - Math.abs(b.time - follow))[0];
-    if (near) follow = near.time;
+    if (near) {
+      follow = near.time;
+      followed = near;
+    }
   }
 
   const first = list[0];
   const candidate = first && first.time - now < ARRIVING ? first : null;
+  const nearing = registration.alertSoon === true && first && first.time - now < SOON ? first : null;
+  const free = follow == null && (before.count ?? 0) < alertLimitFor(registration);
   let count = before.count ?? 0;
   let fire = null;
 
   if (kept == null && candidate && candidate.time < registration.since + ARRIVING) {
     follow = candidate.time;
-  } else if (candidate && follow == null && count < alertLimitFor(registration)) {
+  } else if (soon && follow != null) {
+    if (followed && follow - now < ARRIVING) {
+      soon = false;
+      fire = { bus: followed.bus, time: follow, n: count, stage: "arr" };
+    }
+  } else if (candidate && free) {
     count += 1;
     follow = candidate.time;
-    fire = { bus: candidate.bus, time: candidate.time, n: count };
+    fire = { bus: candidate.bus, time: candidate.time, n: count, stage: "arr" };
+  } else if (nearing && free) {
+    count += 1;
+    follow = nearing.time;
+    soon = true;
+    if (!(kept == null && nearing.time < registration.since + SOON)) {
+      fire = { bus: nearing.bus, time: nearing.time, n: count, stage: "soon" };
+    }
   }
 
-  const alerts = { count, follow };
-  const changed = kept == null || kept.count !== count || (kept.follow ?? null) !== follow;
+  const alerts = soon ? { count, follow, soon: true } : { count, follow };
+  const changed = kept == null || kept.count !== count || (kept.follow ?? null) !== follow || (kept.soon === true) !== soon;
   return { alerts, fire, changed };
 }
 
