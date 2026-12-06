@@ -186,7 +186,8 @@ function arrivalAlert(registration, service, now) {
     if (due.length) {
       const lead = Math.min(...due);
       pending = pending.filter((value) => !due.includes(value));
-      fire = { bus: followed.bus, time: follow, n: count, stage: lead === 0 ? "arr" : "soon", lead };
+      const next = list.filter(({ time }) => time > follow + DEPARTED_AFTER).slice(0, 2).map(({ time }) => time);
+      fire = { bus: followed.bus, time: follow, n: count, stage: lead === 0 ? "arr" : "soon", lead, next };
     }
   }
 

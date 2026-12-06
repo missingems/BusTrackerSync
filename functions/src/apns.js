@@ -144,13 +144,19 @@ function arrivalPayload({ registration, id, fire, operator, now }) {
   const soon = fire.stage === "soon";
   const minutes = String(Math.max(1, Math.floor((fire.time - (now ?? fire.time)) / 60_000)));
   arrival.lead = soon ? Number(fire.lead ?? 0) : 0;
+  const at = now ?? fire.time;
+  const after = registration.alertNext === true && Array.isArray(fire.next)
+    ? [...new Set(fire.next.filter(Number.isFinite).map((time) => Math.max(1, Math.floor((time - at) / 60_000))))].filter((value) => value > Number(minutes) || !soon).slice(0, 2)
+    : [];
+  const body = after.length
+    ? { "loc-key": `${stopName ? "ArrivalAlertBodyNext" : "ArrivalAlertBodyCodeNext"}${after.length}`, "loc-args": [stopName ?? stopCode, ...after.map(String)] }
+    : { "loc-key": stopName ? "ArrivalAlertBody" : "ArrivalAlertBodyCode", "loc-args": [stopName ?? stopCode] };
   return {
     aps: {
       alert: {
         "title-loc-key": soon ? "ArrivalSoonTitle" : "ArrivalAlertTitle",
         "title-loc-args": soon ? [service, minutes] : [service],
-        "loc-key": stopName ? "ArrivalAlertBody" : "ArrivalAlertBodyCode",
-        "loc-args": [stopName ?? stopCode],
+        ...body,
       },
       sound: "default",
       category: "BUS_ARRIVING",

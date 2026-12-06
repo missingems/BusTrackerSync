@@ -217,11 +217,11 @@ test("collapse id stays within 64 bytes for the longest activity id, and expiry 
 });
 
 test("alert fields are validated, and a bad one is dropped instead of rejecting", () => {
-  assert.deepEqual(alertFields({}), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null });
-  assert.deepEqual(alertFields(undefined), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null });
-  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, stopName: "  Orchard Stn ", alertLimit: 2 }), { alertToken: ALERT_TOKEN, stopName: "Orchard Stn", alertLimit: 2, alertSoon: null, alertLeads: null });
-  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN }), { alertToken: ALERT_TOKEN, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null });
-  assert.deepEqual(alertFields({ alertToken: null, alertLimit: 2 }), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null });
+  assert.deepEqual(alertFields({}), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null });
+  assert.deepEqual(alertFields(undefined), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null });
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, stopName: "  Orchard Stn ", alertLimit: 2 }), { alertToken: ALERT_TOKEN, stopName: "Orchard Stn", alertLimit: 2, alertSoon: null, alertLeads: null, alertNext: null });
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN }), { alertToken: ALERT_TOKEN, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null });
+  assert.deepEqual(alertFields({ alertToken: null, alertLimit: 2 }), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null });
   for (const bad of ["xyz", "AB".repeat(40), "ab".repeat(101), "ab".repeat(31), 12, {}]) assert.equal(alertFields({ alertToken: bad, alertLimit: 2 }).alertToken, null);
   assert.equal(alertFields({ alertToken: "ab".repeat(32) }).alertToken, "ab".repeat(32));
   assert.equal(alertFields({ alertToken: "ab".repeat(100) }).alertToken, "ab".repeat(100));
@@ -574,12 +574,12 @@ test("reminders already passed when tracking starts are skipped, later ones stil
 
 test("alertLeads are validated, sorted, capped at three, and fall back to alertSoon or Arr", () => {
   const { alertLeadsFor } = require("../src/state");
-  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, alertLeads: [0, 4, 4, 21, -1, 1.5, "2", 10] }).alertLeads, [10, 4, 0]);
-  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, alertLeads: [0, 1, 3, 20, 5] }).alertLeads, [20, 5, 3]);
-  assert.deepEqual(alertLeadsFor({ alertLeads: [1, 7, 0, 30] }), [7, 1, 0]);
-  assert.equal(alertFields({ alertToken: ALERT_TOKEN, alertLeads: [] }).alertLeads, null);
-  assert.equal(alertFields({ alertLeads: [0] }).alertLeads, null);
-  assert.deepEqual(alertLeadsFor({ alertLeads: [0, 4] }), [4, 0]);
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, alertLeads: [0, 4, 4, 21, -1, 1.5, "2", 10], alertNext: null }).alertLeads, [10, 4, 0]);
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, alertLeads: [0, 1, 3, 20, 5], alertNext: null }).alertLeads, [20, 5, 3]);
+  assert.deepEqual(alertLeadsFor({ alertLeads: [1, 7, 0, 30], alertNext: null }), [7, 1, 0]);
+  assert.equal(alertFields({ alertToken: ALERT_TOKEN, alertLeads: [], alertNext: null }).alertLeads, null);
+  assert.equal(alertFields({ alertLeads: [0], alertNext: null }).alertLeads, null);
+  assert.deepEqual(alertLeadsFor({ alertLeads: [0, 4], alertNext: null }), [4, 0]);
   assert.deepEqual(alertLeadsFor({ alertSoon: true }), [2, 0]);
   assert.deepEqual(alertLeadsFor({}), [0]);
 });
@@ -591,4 +591,39 @@ test("the reminder push says the minutes shown in the app and has its own collap
   assert.deepEqual(payload.aps.alert["title-loc-args"], ["15", "4"]);
   assert.equal(payload.arrival.lead, 4);
   assert.ok(arrivalHeaders({ id: "abc-12345678", fire, now })["apns-collapse-id"].startsWith("soon4-"));
+});
+
+test("with alertNext the body lists the next two buses after the alerted one", () => {
+  const result = arrivalAlert(registration({ alerts: undefined }), { NextBus: bus(now + 20_000), NextBus2: bus(now + 200_000), NextBus3: bus(now + 620_000) }, now);
+  assert.ok(result.fire);
+  assert.deepEqual(result.fire.next, [now + 200_000, now + 620_000]);
+  const payload = arrivalPayload({ registration: registration({ alertNext: true }), id: "abc-12345678", fire: result.fire, operator: "SBST", now });
+  assert.equal(payload.aps.alert["loc-key"], "ArrivalAlertBodyNext2");
+  assert.deepEqual(payload.aps.alert["loc-args"], ["Orchard Stn", "3", "10"]);
+  const coded = arrivalPayload({ registration: registration({ alertNext: true, stopName: null }), id: "abc-12345678", fire: { ...result.fire, next: [now + 200_000] }, operator: "SBST", now });
+  assert.equal(coded.aps.alert["loc-key"], "ArrivalAlertBodyCodeNext1");
+  assert.deepEqual(coded.aps.alert["loc-args"], ["83139", "3"]);
+});
+
+test("without alertNext, or with no later bus, the body stays the plain stop line", () => {
+  const withNext = { bus: bus(now + 20_000), time: now + 20_000, n: 1, stage: "arr", lead: 0, next: [now + 200_000] };
+  const old = arrivalPayload({ registration: registration(), id: "abc-12345678", fire: withNext, operator: "SBST", now });
+  assert.equal(old.aps.alert["loc-key"], "ArrivalAlertBody");
+  assert.deepEqual(old.aps.alert["loc-args"], ["Orchard Stn"]);
+  const none = arrivalPayload({ registration: registration({ alertNext: true }), id: "abc-12345678", fire: { ...withNext, next: [] }, operator: "SBST", now });
+  assert.equal(none.aps.alert["loc-key"], "ArrivalAlertBody");
+});
+
+test("a reminder lists only buses later than the one it is about", () => {
+  const soon = { bus: bus(now + 300_000), time: now + 300_000, n: 1, stage: "soon", lead: 5, next: [now + 330_000, now + 720_000] };
+  const payload = arrivalPayload({ registration: registration({ alertNext: true }), id: "abc-12345678", fire: soon, operator: "SBST", now });
+  assert.equal(payload.aps.alert["title-loc-key"], "ArrivalSoonTitle");
+  assert.equal(payload.aps.alert["loc-key"], "ArrivalAlertBodyNext1");
+  assert.deepEqual(payload.aps.alert["loc-args"], ["Orchard Stn", "12"]);
+});
+
+test("alertFields keeps alertNext only with a valid token", () => {
+  assert.equal(alertFields({ alertToken: ALERT_TOKEN, alertNext: true }).alertNext, true);
+  assert.equal(alertFields({ alertToken: null, alertNext: true }).alertNext, null);
+  assert.equal(alertFields({ alertToken: ALERT_TOKEN, alertNext: "yes" }).alertNext, null);
 });
