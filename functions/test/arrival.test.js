@@ -1,0 +1,341 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const { arrivalAlert } = require("../src/state");
+const { arrivalPayload, arrivalHeaders } = require("../src/apns");
+const { alertFields } = require("../src/alertFields");
+const { coordinate } = require("../src/ops");
+const { memoryRef } = require("./support/memory-ref");
+const { pollRound } = require("../src/poller");
+
+const now = Date.parse("2026-12-06T08:00:00Z");
+const iso = (ms) => new Date(ms).toISOString().replace("Z", "+00:00");
+const bus = (ms, extra = {}) => ({ EstimatedArrival: iso(ms), Load: "SEA", Type: "SD", ...extra });
+const ALERT_TOKEN = "cd".repeat(40);
+const registration = (extra = {}) => ({
+  token: "ab".repeat(32),
+  alertToken: ALERT_TOKEN,
+  stopName: "Orchard Stn",
+  service: "15",
+  stopCode: "83139",
+  environment: "sandbox",
+  tracked: now + 300_000,
+  since: now - 300_000,
+  createdAt: now - 300_000,
+  ...extra,
+});
+
+function drive(initial, steps) {
+  let current = initial;
+  return steps.map(([at, service]) => {
+    const result = arrivalAlert(current, service, at);
+    current = { ...current, alerts: result.alerts };
+    return result;
+  });
+}
+
+const fired = (results) => results.map((result) => result.fire?.n ?? null);
+
+test("no alert token means no alerts and no state", () => {
+  const result = arrivalAlert(registration({ alertToken: null }), { NextBus: bus(now + 30_000) }, now);
+  assert.deepEqual(result, { alerts: null, fire: null, changed: false });
+});
+
+test("a bus already arriving when the activity started is skipped silently", () => {
+  const start = registration({ since: now - 30_000 });
+  const result = arrivalAlert(start, { NextBus: bus(now + 20_000) }, now);
+  assert.equal(result.fire, null);
+  assert.equal(result.changed, true);
+  assert.deepEqual(result.alerts, { count: 0, follow: now + 20_000 });
+  const results = drive(start, [[now, { NextBus: bus(now + 20_000) }], [now + 10_000, { NextBus: bus(now + 20_000) }]]);
+  assert.deepEqual(fired(results), [null, null]);
+  assert.equal(results[1].changed, false);
+});
+
+test("seeding with no bus yet records that the check happened", () => {
+  const result = arrivalAlert(registration(), { NextBus: bus(now + 300_000) }, now);
+  assert.equal(result.fire, null);
+  assert.equal(result.changed, true);
+  assert.deepEqual(result.alerts, { count: 0, follow: null });
+});
+
+test("a bus that turns Arr after the start fires, even on the first poll", () => {
+  const result = arrivalAlert(registration(), { NextBus: bus(now + 40_000) }, now);
+  assert.equal(result.fire.n, 1);
+  assert.equal(result.fire.time, now + 40_000);
+  assert.deepEqual(result.alerts, { count: 1, follow: now + 40_000 });
+});
+
+test("a bus further than a minute away does not fire", () => {
+  const result = arrivalAlert(registration({ alerts: { count: 0, follow: null } }), { NextBus: bus(now + 61_000) }, now);
+  assert.equal(result.fire, null);
+  assert.equal(result.changed, false);
+});
+
+test("Arr, then 2 min, then Arr again does not fire twice", () => {
+  const results = drive(registration(), [
+    [now, { NextBus: bus(now + 40_000) }],
+    [now + 20_000, { NextBus: bus(now + 120_000) }],
+    [now + 50_000, { NextBus: bus(now + 130_000) }],
+    [now + 90_000, { NextBus: bus(now + 130_000) }],
+  ]);
+  assert.deepEqual(fired(results), [1, null, null, null]);
+});
+
+test("the next bus fires as number 2 once the first has departed", () => {
+  const first = bus(now + 40_000);
+  const second = bus(now + 500_000);
+  const results = drive(registration(), [
+    [now, { NextBus: first, NextBus2: second }],
+    [now + 100_000, { NextBus: second }],
+    [now + 400_000, { NextBus: second }],
+    [now + 460_000, { NextBus: second }],
+  ]);
+  assert.deepEqual(fired(results), [1, null, null, 2]);
+  assert.equal(results[3].fire.time, now + 500_000);
+});
+
+function firedWith(alertLimit) {
+  let current = registration(alertLimit === undefined ? {} : { alertLimit });
+  return [40_000, 400_000, 800_000, 1_200_000].map((offset) => {
+    const at = now + offset;
+    const result = arrivalAlert(current, { NextBus: bus(at + 30_000) }, at);
+    current = { ...current, alerts: result.alerts };
+    return result.fire?.n ?? null;
+  });
+}
+
+test("at most three alerts fire by default", () => {
+  assert.deepEqual(firedWith(undefined), [1, 2, 3, null]);
+});
+
+test("alertLimit 1 and 2 cap the alerts, and an oversized limit still means 3", () => {
+  assert.deepEqual(firedWith(1), [1, null, null, null]);
+  assert.deepEqual(firedWith(2), [1, 2, null, null]);
+  assert.deepEqual(firedWith(3), [1, 2, 3, null]);
+  assert.deepEqual(firedWith(9), [1, 2, 3, null]);
+});
+
+test("two buses bunched within two minutes give one alert", () => {
+  const results = drive(registration(), [
+    [now, { NextBus: bus(now + 40_000), NextBus2: bus(now + 130_000) }],
+    [now + 60_000, { NextBus: bus(now + 40_000), NextBus2: bus(now + 130_000) }],
+    [now + 100_000, { NextBus: bus(now + 130_000) }],
+    [now + 140_000, { NextBus: bus(now + 130_000) }],
+  ]);
+  assert.deepEqual(fired(results), [1, null, null, null]);
+});
+
+test("a bus that vanishes from the list frees the follow slot after it has left", () => {
+  const results = drive(registration(), [
+    [now, { NextBus: bus(now + 40_000) }],
+    [now + 60_000, {}],
+    [now + 90_000, { NextBus: bus(now + 600_000) }],
+    [now + 570_000, { NextBus: bus(now + 600_000) }],
+  ]);
+  assert.deepEqual(fired(results), [1, null, null, 2]);
+});
+
+const fire = (extra = {}) => ({
+  bus: bus(now + 40_000, { Latitude: "1.3000", Longitude: "103.8000", VisitNumber: "1", DestinationCode: "10009", ...extra }),
+  time: now + 40_000,
+  n: 2,
+});
+
+test("the alert payload carries loc keys, category, time-sensitive level and the arrival data", () => {
+  const payload = arrivalPayload({ registration: registration(), id: "abc-12345678", fire: fire(), operator: "SBST" });
+  assert.deepEqual(payload, {
+    aps: {
+      alert: { "title-loc-key": "ArrivalAlertTitle", "title-loc-args": ["15"], "loc-key": "ArrivalAlertBody", "loc-args": ["Orchard Stn"] },
+      sound: "default",
+      category: "BUS_ARRIVING",
+      "thread-id": "arrival-abc-12345678",
+      "interruption-level": "time-sensitive",
+    },
+    arrival: {
+      id: "abc-12345678",
+      service: "15",
+      stopCode: "83139",
+      eta: (now + 40_000) / 1000,
+      lat: 1.3,
+      lng: 103.8,
+      operator: "SBST",
+      load: "SEA",
+      type: "SD",
+      visit: 1,
+      destination: "10009",
+      n: 2,
+    },
+  });
+});
+
+test("without a stop name the body uses the stop code, and a missing position omits lat and lng", () => {
+  const payload = arrivalPayload({ registration: registration({ stopName: null }), id: "abc-12345678", fire: fire({ Latitude: "0", Longitude: "0" }), operator: null });
+  assert.equal(payload.aps.alert["loc-key"], "ArrivalAlertBodyCode");
+  assert.deepEqual(payload.aps.alert["loc-args"], ["83139"]);
+  assert.equal("lat" in payload.arrival, false);
+  assert.equal("lng" in payload.arrival, false);
+  assert.equal(payload.arrival.operator, null);
+});
+
+test("collapse id stays within 64 bytes for the longest activity id, and expiry is three minutes", () => {
+  const id = "A".repeat(64);
+  const headers = arrivalHeaders({ id, fire: { n: 3 }, now });
+  const digest = crypto.createHash("sha256").update(id).digest("hex").slice(0, 16);
+  assert.equal(headers["apns-collapse-id"], `arr-${digest}-3`);
+  assert.ok(Buffer.byteLength(headers["apns-collapse-id"]) <= 64);
+  assert.equal(headers["apns-expiration"], String(now / 1000 + 180));
+});
+
+test("alert fields are validated", () => {
+  assert.deepEqual(alertFields({}), { alertToken: null, stopName: null, alertLimit: null });
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, stopName: "  Orchard Stn ", alertLimit: 2 }), { alertToken: ALERT_TOKEN, stopName: "Orchard Stn", alertLimit: 2 });
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN }), { alertToken: ALERT_TOKEN, stopName: null, alertLimit: null });
+  assert.deepEqual(alertFields({ alertToken: null, alertLimit: 2 }), { alertToken: null, stopName: null, alertLimit: null });
+  assert.equal(alertFields({ alertToken: "xyz" }), null);
+  assert.equal(alertFields({ alertToken: "AB".repeat(40) }), null);
+  assert.equal(alertFields({ alertToken: "ab".repeat(81) }), null);
+  assert.equal(alertFields({ alertToken: 12 }), null);
+  assert.equal(alertFields({ stopName: "x".repeat(81) }), null);
+  assert.equal(alertFields({ stopName: 5 }), null);
+  assert.equal(alertFields({ stopName: "   " }).stopName, null);
+  for (const bad of [0, 4, -1, 1.5, "2", true]) assert.equal(alertFields({ alertToken: ALERT_TOKEN, alertLimit: bad }), null);
+  for (const good of [1, 2, 3]) assert.equal(alertFields({ alertToken: ALERT_TOKEN, alertLimit: good }).alertLimit, good);
+});
+
+test("ops still exports coordinate", () => {
+  assert.deepEqual(coordinate("1.3", "103.8"), { lat: 1.3, lng: 103.8 });
+  assert.equal(coordinate("0", "0"), null);
+});
+
+function poll(data, services, apns, at = now) {
+  return pollRound({ ref: memoryRef(data), accountKey: "k", apns, fetcher: async () => services, now: () => at, log: {} });
+}
+
+const arriving = [{ ServiceNo: "15", Operator: "SBST", NextBus: bus(now + 40_000, { Latitude: "1.3", Longitude: "103.8" }) }];
+const recorder = (sent, respond = () => ({ status: 200, reason: null })) => ({
+  send: async (push) => {
+    sent.push(push);
+    return respond(push);
+  },
+});
+const kinds = (sent) => sent.map((push) => push.pushType ?? "liveactivity");
+
+test("poller sends one alert push with persisted state, and not again on the next poll", async () => {
+  const data = { a: registration() };
+  const sent = [];
+  const stats = await poll(data, arriving, recorder(sent));
+  const alert = sent.find((push) => push.pushType === "alert");
+  const activity = sent.find((push) => push.pushType === undefined);
+  assert.ok(alert && activity);
+  assert.equal(alert.token, ALERT_TOKEN);
+  assert.equal(alert.environment, "sandbox");
+  assert.equal(alert.priority, 10);
+  assert.equal(alert.payload.aps.category, "BUS_ARRIVING");
+  assert.equal(alert.payload.arrival.operator, "SBST");
+  assert.equal(alert.payload.arrival.n, 1);
+  assert.ok(alert.headers["apns-collapse-id"].length <= 64);
+  assert.equal(activity.token, "ab".repeat(32));
+  assert.deepEqual(data.a.alerts, { count: 1, follow: now + 40_000 });
+  assert.equal(stats.alerts, 1);
+  await poll(data, arriving, recorder(sent), now + 5_000);
+  assert.equal(kinds(sent).filter((kind) => kind === "alert").length, 1);
+});
+
+test("alert state is persisted before the alert is sent", async () => {
+  const data = { a: registration() };
+  let seen = null;
+  const apns = {
+    send: async (push) => {
+      if (push.pushType === "alert") seen = structuredClone(data.a.alerts);
+      return { status: 200 };
+    },
+  };
+  await poll(data, arriving, apns);
+  assert.deepEqual(seen, { count: 1, follow: now + 40_000 });
+});
+
+test("a poll that pushes nothing to the Live Activity still persists and sends the alert", async () => {
+  const data = {
+    a: registration({
+      tracked: now + 40_000,
+      last: { arrival: now + 40_000, following: null, load: "SEA", vehicle: "SD" },
+      lastPushAt: now - 5_000,
+      alerts: { count: 0, follow: null },
+    }),
+  };
+  const sent = [];
+  await poll(data, arriving, recorder(sent));
+  assert.deepEqual(kinds(sent), ["alert"]);
+  assert.deepEqual(data.a.alerts, { count: 1, follow: now + 40_000 });
+});
+
+test("a failed alert is not retried, because the state was saved first", async () => {
+  const data = { a: registration() };
+  const first = await poll(data, arriving, recorder([], (push) => (push.pushType === "alert" ? { status: 503, reason: "ServiceUnavailable" } : { status: 200 })));
+  assert.equal(first.alertFailures, 1);
+  assert.equal(data.a.alertToken, ALERT_TOKEN);
+  const sent = [];
+  await poll(data, arriving, recorder(sent), now + 5_000);
+  assert.equal(kinds(sent).filter((kind) => kind === "alert").length, 0);
+});
+
+test("a dead alert token clears only the alert token", async () => {
+  const data = { a: registration() };
+  await poll(data, arriving, recorder([], (push) => (push.pushType === "alert" ? { status: 410, reason: "Unregistered" } : { status: 200 })));
+  assert.ok(data.a);
+  assert.ok(!data.a.alertToken);
+  assert.equal(data.a.token, "ab".repeat(32));
+  assert.deepEqual(data.a.alerts, { count: 1, follow: now + 40_000 });
+  assert.ok(data.a.last, "the Live Activity push still went through");
+});
+
+test("a failed Live Activity push still lets the alert go", async () => {
+  const data = { a: registration() };
+  const sent = [];
+  const stats = await poll(data, arriving, recorder(sent, (push) => (push.pushType === "alert" ? { status: 200 } : { status: 503, reason: "ServiceUnavailable" })));
+  assert.ok(kinds(sent).includes("alert"));
+  assert.equal(stats.failures, 1);
+  assert.equal(stats.alerts, 1);
+});
+
+test("an alert that throws does not stop the Live Activity push", async () => {
+  const data = { a: registration() };
+  const sent = [];
+  const apns = {
+    send: async (push) => {
+      if (push.pushType === "alert") throw new Error("socket closed");
+      sent.push(push);
+      return { status: 200 };
+    },
+  };
+  const stats = await poll(data, arriving, apns);
+  assert.equal(sent.length, 1);
+  assert.equal(stats.alertFailures, 1);
+  assert.equal(stats.updates, 1);
+});
+
+test("registrations without an alert token send no alert and store no alert state", async () => {
+  const data = { a: registration({ alertToken: null }) };
+  const sent = [];
+  await poll(data, arriving, recorder(sent));
+  assert.deepEqual(kinds(sent), ["liveactivity"]);
+  assert.equal(data.a.alerts, undefined);
+});
+
+test("no alert goes out for an activity that is ending", async () => {
+  const data = { a: registration({ replaced: now - 1_000 }) };
+  const sent = [];
+  await poll(data, arriving, recorder(sent));
+  assert.deepEqual(kinds(sent), ["liveactivity"]);
+});
+
+test("alertLimit 1 stops after one alert across polls", async () => {
+  const data = { a: registration({ alertLimit: 1 }) };
+  const sent = [];
+  await poll(data, arriving, recorder(sent));
+  const later = now + 400_000;
+  await poll(data, [{ ServiceNo: "15", NextBus: bus(later + 30_000) }], recorder(sent), later);
+  assert.equal(kinds(sent).filter((kind) => kind === "alert").length, 1);
+  assert.equal(data.a.alerts.count, 1);
+});

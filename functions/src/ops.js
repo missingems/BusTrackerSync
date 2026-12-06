@@ -1,5 +1,6 @@
 const crypto = require("node:crypto");
 const { fetchStop, inPool } = require("./poller");
+const { coordinate } = require("./geo");
 
 const STOP = /^\d{5}$/;
 const SERVICE = /^[0-9A-Za-z]{1,5}$/;
@@ -72,14 +73,6 @@ function subscriberSummary(registrations, now) {
     oldestAgeMs: oldest,
     newestAgeMs: newest,
   };
-}
-
-function coordinate(latitude, longitude) {
-  const lat = Number.parseFloat(latitude);
-  const lng = Number.parseFloat(longitude);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) return null;
-  if (lat < 1 || lat > 1.6 || lng < 103.5 || lng > 104.2) return null;
-  return { lat, lng };
 }
 
 function liveBuses(services, serviceNo) {
@@ -245,4 +238,4 @@ function makeOpsHandler({ db, secret, accountKey, origins, emulated = false, fet
   };
 }
 
-module.exports = { makeOpsHandler, secretMatches, allowsOrigin, subscriberSummary, liveBuses, routeStatus, stable, hash, parseStops, MAX_LIVE_STOPS };
+module.exports = { makeOpsHandler, coordinate, secretMatches, allowsOrigin, subscriberSummary, liveBuses, routeStatus, stable, hash, parseStops, MAX_LIVE_STOPS };

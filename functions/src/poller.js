@@ -1,5 +1,5 @@
-const { next, nextStop } = require("./state");
-const { payloadFor, isGone } = require("./apns");
+const { next, nextStop, arrivalAlert } = require("./state");
+const { payloadFor, arrivalPayload, arrivalHeaders, isGone } = require("./apns");
 
 const LTA_URL = "https://datamall2.mytransport.sg/ltaodataservice/v3/BusArrival";
 const LTA_CONCURRENCY = 24;
@@ -37,6 +37,35 @@ function patch(ref, id, token, values) {
   });
 }
 
+async function sendArrivalAlert({ ref, id, registration, service, at, apns, stats, log }) {
+  try {
+    const { alerts, fire, changed } = arrivalAlert(registration, service, at);
+    if (!changed && !fire) return;
+    const saved = await patch(ref, id, registration.token, { alerts });
+    if (saved?.committed === false) return;
+    if (!fire) return;
+    const response = await apns.send({
+      token: registration.alertToken,
+      environment: registration.environment,
+      pushType: "alert",
+      priority: 10,
+      headers: arrivalHeaders({ id, fire, now: at }),
+      payload: arrivalPayload({ registration, id, fire, operator: service?.Operator }),
+      id,
+    });
+    log.info?.(`APNs ${response.status} ${response.reason ?? ""} arrival ${id} ${registration.service}@${registration.stopCode} n=${fire.n}`);
+    if (response.status === 200) {
+      stats.alerts += 1;
+      return;
+    }
+    stats.alertFailures += 1;
+    if (isGone(response)) await patch(ref, id, registration.token, { alertToken: null });
+  } catch (error) {
+    stats.alertFailures += 1;
+    log.warn?.(`Arrival alert for ${id} failed: ${error.message}`);
+  }
+}
+
 async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, now = () => Date.now(), log = console }) {
   const started = now();
   const byPoll = ref.orderByChild("nextPollAt");
@@ -46,7 +75,7 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, now = () 
   ]);
   const registrations = dueSnapshot.val() ?? {};
   const upcoming = Object.values(upcomingSnapshot.val() ?? {});
-  const stats = { stops: 0, activities: 0, waiting: upcoming.length, updates: 0, ends: 0, removed: 0, ltaErrors: 0, failures: 0 };
+  const stats = { stops: 0, activities: 0, waiting: upcoming.length, updates: 0, ends: 0, removed: 0, ltaErrors: 0, failures: 0, alerts: 0, alertFailures: 0 };
   const byStop = {};
   let soonest = Math.min(Infinity, ...upcoming.map((registration) => registration.nextPollAt));
   const due = (at) => { soonest = Math.min(soonest, at); };
@@ -79,9 +108,9 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, now = () 
       stats.activities += 1;
       const at = now();
       const stop = registration.kind === "stop";
-      const result = stop
-        ? nextStop(registration, services, at)
-        : next(registration, services.find((candidate) => candidate.ServiceNo === registration.service), at);
+      const service = stop ? null : services.find((candidate) => candidate.ServiceNo === registration.service);
+      const result = stop ? nextStop(registration, services, at) : next(registration, service, at);
+      if (!stop && result.action !== "end") await sendArrivalAlert({ ref, id, registration, service, at, apns, stats, log });
       const nextPollAt = result.nextPollAt > at ? result.nextPollAt : null;
       if (result.action === "none") {
         due(nextPollAt ?? at);

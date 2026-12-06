@@ -13,6 +13,9 @@ const STOP_WINDOW = 20 * 60_000;
 const DEPARTED_AFTER = 30_000;
 const BLANK_TOLERANCE = 90_000;
 const STOP_SHIFT = 30_000;
+const ALERT_LIMIT = 3;
+const ARRIVING = 60_000;
+const FOLLOW = 120_000;
 
 function staleDate(now) {
   return now + STALE_AFTER;
@@ -116,6 +119,46 @@ function next(registration, service, now) {
   };
 }
 
+function alertLimitFor(registration) {
+  const value = registration.alertLimit;
+  if (!Number.isInteger(value) || value < 1) return ALERT_LIMIT;
+  return Math.min(value, ALERT_LIMIT);
+}
+
+function arrivalAlert(registration, service, now) {
+  const kept = registration.alerts ?? null;
+  if (!registration.alertToken) return { alerts: kept, fire: null, changed: false };
+
+  const list = arrivals(service).filter(({ time }) => time >= now - DEPARTED_AFTER);
+  const before = kept ?? { count: 0, follow: null };
+  let follow = before.follow ?? null;
+
+  if (follow != null) {
+    const near = list
+      .filter(({ time }) => Math.abs(time - follow) <= FOLLOW)
+      .sort((a, b) => Math.abs(a.time - follow) - Math.abs(b.time - follow))[0];
+    if (near) follow = near.time;
+    else if (now > follow + DEPARTED_AFTER) follow = null;
+  }
+
+  const first = list[0];
+  const candidate = first && first.time - now < ARRIVING ? first : null;
+  let count = before.count ?? 0;
+  let fire = null;
+
+  if (kept == null && candidate && candidate.time < registration.since + ARRIVING) {
+    follow = candidate.time;
+  } else if (candidate && follow == null && count < alertLimitFor(registration)) {
+    count += 1;
+    follow = candidate.time;
+    fire = { bus: candidate.bus, time: candidate.time, n: count };
+  }
+
+  const alerts = { count, follow };
+  const changed = kept == null || kept.count !== count || (kept.follow ?? null) !== follow;
+  return { alerts, fire, changed };
+}
+
 function stopArrivals(services, now) {
   return (services ?? [])
     .flatMap((service) => arrivals(service).map(({ bus, time }) => ({ service: service.ServiceNo, operatorCode: service.Operator || null, load: bus.Load || null, time })))
@@ -178,4 +221,4 @@ function nextStop(registration, services, now) {
   };
 }
 
-module.exports = { next, nextStop, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
+module.exports = { next, nextStop, arrivalAlert, ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };

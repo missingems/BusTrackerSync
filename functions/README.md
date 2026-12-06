@@ -131,6 +131,10 @@ After deploying:
 - Make sure the live RTDB rules deny client access to `/liveActivities`. The functions use the Admin SDK, so they don't need client access.
 - Release builds need `aps-environment` set to `production`. Xcode's automatic signing does this when it archives.
 
+## Arrival alerts
+
+A bus registration (`PUT liveActivity`) may also carry `alertToken` (the device's APNs token, 64 to 160 lowercase hex characters), `stopName` (at most 80 characters) and `alertLimit` (an integer 1 to 3, sent only with `alertToken`, default 3). Without `alertToken` the registration never alerts, and a re-PUT without it turns alerts off. `pollLiveActivities` then sends an ordinary `alert` push (bundle id topic, priority 10, `interruption-level: time-sensitive`, category `BUS_ARRIVING`) each time a different bus turns "Arr" (under a minute away), up to `min(alertLimit, 3)` per registration. Progress is `alerts: {count, follow}` on the registration, saved before the push is sent, so an alert is sent at most once. A bus that was already arriving when the activity started is skipped. Two buses within two minutes of each other count as one. A dead alert token clears only `alertToken`. The payload carries an `arrival` object (`id`, `service`, `stopCode`, `eta`, `lat`/`lng` when LTA gives a position, `operator`, `load`, `type`, `visit`, `destination`, `n`).
+
 ## Service alerts
 
 `pollServiceAlerts` pushes an ordinary alert to subscribed devices when LTA reports a train line disruption, and again when the line is back to normal.

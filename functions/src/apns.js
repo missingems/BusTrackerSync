@@ -1,5 +1,6 @@
 const crypto = require("node:crypto");
 const http2 = require("node:http2");
+const { coordinate } = require("./geo");
 
 const HOSTS = {
   sandbox: "https://api.sandbox.push.apple.com",
@@ -112,6 +113,52 @@ function payloadFor(result, now) {
   return { aps };
 }
 
+const ALERT_LIFETIME = 180;
+
+function arrivalPayload({ registration, id, fire, operator }) {
+  const { service, stopCode } = registration;
+  const stopName = registration.stopName || null;
+  const bus = fire.bus ?? {};
+  const position = coordinate(bus.Latitude, bus.Longitude);
+  const visit = Number.parseInt(bus.VisitNumber, 10);
+  const arrival = {
+    id,
+    service,
+    stopCode,
+    eta: Math.round(fire.time / 1000),
+    ...(position ?? {}),
+    operator: operator || null,
+    load: bus.Load || null,
+    type: bus.Type || null,
+    visit: Number.isFinite(visit) ? visit : null,
+    destination: /^\d{5}$/.test(bus.DestinationCode ?? "") ? bus.DestinationCode : null,
+    n: fire.n,
+  };
+  return {
+    aps: {
+      alert: {
+        "title-loc-key": "ArrivalAlertTitle",
+        "title-loc-args": [service],
+        "loc-key": stopName ? "ArrivalAlertBody" : "ArrivalAlertBodyCode",
+        "loc-args": [stopName ?? stopCode],
+      },
+      sound: "default",
+      category: "BUS_ARRIVING",
+      "thread-id": `arrival-${id}`,
+      "interruption-level": "time-sensitive",
+    },
+    arrival,
+  };
+}
+
+function arrivalHeaders({ id, fire, now }) {
+  const digest = crypto.createHash("sha256").update(id).digest("hex").slice(0, 16);
+  return {
+    "apns-expiration": String(Math.floor(now / 1000) + ALERT_LIFETIME),
+    "apns-collapse-id": `arr-${digest}-${fire.n}`,
+  };
+}
+
 function isGone({ status, reason }) {
   return status === 410 || (status === 400 && ["BadDeviceToken", "DeviceTokenNotForTopic", "Unregistered"].includes(reason));
 }
@@ -120,4 +167,4 @@ function isDeadToken({ status, reason }) {
   return status === 410 || (status === 400 && ["BadDeviceToken", "Unregistered"].includes(reason));
 }
 
-module.exports = { APNs, RecordingAPNs, payloadFor, isGone, isDeadToken };
+module.exports = { APNs, RecordingAPNs, payloadFor, arrivalPayload, arrivalHeaders, isGone, isDeadToken };
