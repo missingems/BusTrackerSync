@@ -562,10 +562,11 @@ test("reminders already passed when tracking starts are skipped, later ones stil
   assert.deepEqual(results[0].alerts, { count: 1, follow: eta, pending: [0] });
 });
 
-test("alertLeads are validated, sorted, capped at four, and fall back to alertSoon or Arr", () => {
+test("alertLeads are validated, sorted, capped at three, and fall back to alertSoon or Arr", () => {
   const { alertLeadsFor } = require("../src/state");
-  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, alertLeads: [0, 4, 4, 7, "2", 10] }).alertLeads, [10, 4, 0]);
-  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, alertLeads: [0, 2, 3, 4, 5] }).alertLeads, [5, 4, 3, 2]);
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, alertLeads: [0, 4, 4, 21, -1, 1.5, "2", 10] }).alertLeads, [10, 4, 0]);
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, alertLeads: [0, 1, 3, 20, 5] }).alertLeads, [20, 5, 3]);
+  assert.deepEqual(alertLeadsFor({ alertLeads: [1, 7, 0, 30] }), [7, 1, 0]);
   assert.equal(alertFields({ alertToken: ALERT_TOKEN, alertLeads: [] }).alertLeads, null);
   assert.equal(alertFields({ alertLeads: [0] }).alertLeads, null);
   assert.deepEqual(alertLeadsFor({ alertLeads: [0, 4] }), [4, 0]);

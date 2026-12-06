@@ -15,8 +15,9 @@ const BLANK_TOLERANCE = 90_000;
 const STOP_SHIFT = 30_000;
 const ALERT_LIMIT = 3;
 const ARRIVING = 60_000;
-const LEADS = [0, 2, 3, 4, 5, 8, 10];
-const MAX_LEADS = 4;
+const MAX_LEAD = 20;
+const MAX_LEADS = 3;
+const isLead = (lead) => Number.isInteger(lead) && lead >= 0 && lead <= MAX_LEAD;
 const FOLLOW = 120_000;
 
 function staleDate(now) {
@@ -129,7 +130,7 @@ function alertLimitFor(registration) {
 
 function alertLeadsFor(registration) {
   const chosen = Array.isArray(registration.alertLeads)
-    ? [...new Set(registration.alertLeads.filter((lead) => LEADS.includes(lead)))].sort((a, b) => b - a).slice(0, MAX_LEADS)
+    ? [...new Set(registration.alertLeads.filter(isLead))].sort((a, b) => b - a).slice(0, MAX_LEADS)
     : [];
   if (chosen.length) return chosen;
   return registration.alertSoon === true ? [2, 0] : [0];
@@ -257,4 +258,4 @@ function nextStop(registration, services, now) {
   };
 }
 
-module.exports = { next, nextStop, arrivalAlert, alertLeadsFor, LEADS, MAX_LEADS, ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
+module.exports = { next, nextStop, arrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
