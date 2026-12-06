@@ -137,6 +137,7 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
       const fire = !stop && result.action !== "end" ? await commitArrivalAlert({ ref, id, registration, service, at, stats, log }) : null;
       const sendAlert = () => fire && Promise.resolve().then(() => sendArrivalAlert({ ref, id, registration, service, fire, at, apns, stats, log, timeout: alertTimeout }));
       let alert = null;
+      let gone = false;
       try {
         const nextPollAt = result.nextPollAt > at ? result.nextPollAt : null;
         if (result.action === "none") {
@@ -156,10 +157,12 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
           payload: payloadFor(result, at),
           priority: result.action === "end" || result.urgent ? 10 : 5,
           id,
+          timeout: alertTimeout,
         });
 
         log.info?.(`APNs ${response.status} ${response.reason ?? ""} ${result.action} ${id} ${registration.service ?? "stop"}@${registration.stopCode} ${registration.environment}`);
         if (isGone(response)) {
+          gone = true;
           stats.removed += 1;
           await patch(ref, id, registration.token, null);
           return;
@@ -184,6 +187,11 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
         due(nextPollAt ?? at);
         const saved = stop ? { last: result.last } : { tracked: result.tracked, last: result.last };
         await patch(ref, id, registration.token, { ...saved, lastPushAt: at, nextPollAt });
+      } catch (error) {
+        stats.failures += 1;
+        log.warn?.(`poll ${id} failed: ${error?.message ?? error}`);
+        due(at);
+        if (!alert && !gone) alert = sendAlert();
       } finally {
         await alert;
       }

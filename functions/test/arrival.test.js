@@ -438,6 +438,22 @@ test("a stalled alert send times out without holding back the Live Activity push
   assert.deepEqual(data.a.alerts, { count: 1, follow: now + 40_000 });
 });
 
+test("a failed Live Activity send still delivers the committed alert and does not stop the round", async () => {
+  const data = { a: registration() };
+  const sent = [];
+  const apns = {
+    send: async (push) => {
+      sent.push(push);
+      if (push.pushType !== "alert") throw new Error("session closed");
+      return { status: 200 };
+    },
+  };
+  const stats = await pollRound({ ref: memoryRef(data), accountKey: "k", apns, fetcher: async () => arriving, now: () => now, log: {} });
+  assert.deepEqual(kinds(sent), ["liveactivity", "alert"]);
+  assert.equal(stats.alerts, 1);
+  assert.equal(stats.failures, 1);
+});
+
 const stages = (results) => results.map((result) => (result.fire ? `${result.fire.stage}${result.fire.n}` : null));
 const early = (extra = {}) => registration({ alertSoon: true, ...extra });
 
