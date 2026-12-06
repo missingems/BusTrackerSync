@@ -321,6 +321,16 @@ test("a dead alert token clears only the alert token", async () => {
   assert.ok(data.a.last, "the Live Activity push still went through");
 });
 
+test("an ended Live Activity gets no alert and its registration is removed", async () => {
+  const data = { a: registration() };
+  const sent = [];
+  const stats = await poll(data, arriving, recorder(sent, (push) => (push.pushType === "alert" ? { status: 200 } : { status: 410, reason: "Unregistered" })));
+  assert.deepEqual(kinds(sent), ["liveactivity"]);
+  assert.equal(data.a, undefined);
+  assert.equal(stats.alerts, 0);
+  assert.equal(stats.removed, 1);
+});
+
 test("a failed Live Activity push still lets the alert go", async () => {
   const data = { a: registration() };
   const sent = [];

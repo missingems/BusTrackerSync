@@ -135,10 +135,12 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
       const service = stop ? null : services.find((candidate) => candidate.ServiceNo === registration.service);
       const result = stop ? nextStop(registration, services, at) : next(registration, service, at);
       const fire = !stop && result.action !== "end" ? await commitArrivalAlert({ ref, id, registration, service, at, stats, log }) : null;
-      const alert = fire && Promise.resolve().then(() => sendArrivalAlert({ ref, id, registration, service, fire, at, apns, stats, log, timeout: alertTimeout }));
+      const sendAlert = () => fire && Promise.resolve().then(() => sendArrivalAlert({ ref, id, registration, service, fire, at, apns, stats, log, timeout: alertTimeout }));
+      let alert = null;
       try {
         const nextPollAt = result.nextPollAt > at ? result.nextPollAt : null;
         if (result.action === "none") {
+          alert = sendAlert();
           due(nextPollAt ?? at);
           if (stop) {
             if (nextPollAt !== (registration.nextPollAt ?? null)) await patch(ref, id, registration.token, { nextPollAt });
@@ -162,6 +164,7 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
           await patch(ref, id, registration.token, null);
           return;
         }
+        alert = sendAlert();
         if (response.status !== 200) {
           stats.failures += 1;
           log.warn?.(`APNs ${response.status} ${response.reason} for ${id}`);
