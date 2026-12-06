@@ -15,7 +15,8 @@ const BLANK_TOLERANCE = 90_000;
 const STOP_SHIFT = 30_000;
 const ALERT_LIMIT = 3;
 const ARRIVING = 60_000;
-const SOON = 180_000;
+const LEADS = [0, 2, 3, 4, 5, 8, 10];
+const MAX_LEADS = 4;
 const FOLLOW = 120_000;
 
 function staleDate(now) {
@@ -126,18 +127,31 @@ function alertLimitFor(registration) {
   return Math.min(value, ALERT_LIMIT);
 }
 
+function alertLeadsFor(registration) {
+  const chosen = Array.isArray(registration.alertLeads)
+    ? [...new Set(registration.alertLeads.filter((lead) => LEADS.includes(lead)))].sort((a, b) => b - a).slice(0, MAX_LEADS)
+    : [];
+  if (chosen.length) return chosen;
+  return registration.alertSoon === true ? [2, 0] : [0];
+}
+
+function leadWindow(lead) {
+  return (lead + 1) * 60_000;
+}
+
 function arrivalAlert(registration, service, now) {
   const kept = registration.alerts ?? null;
   if (!registration.alertToken) return { alerts: kept, fire: null, changed: false };
 
+  const leads = alertLeadsFor(registration);
   const list = arrivals(service).filter(({ time }) => time >= now - DEPARTED_AFTER);
   const before = kept ?? { count: 0, follow: null };
   let follow = before.follow ?? null;
-  let soon = before.soon === true;
+  let pending = Array.isArray(before.pending) ? before.pending.filter((lead) => leads.includes(lead)) : [];
 
   if (follow != null && now > follow + DEPARTED_AFTER) {
     follow = null;
-    soon = false;
+    pending = [];
   }
   let followed = null;
   if (follow != null) {
@@ -151,34 +165,33 @@ function arrivalAlert(registration, service, now) {
   }
 
   const first = list[0];
-  const candidate = first && first.time - now < ARRIVING ? first : null;
-  const nearing = registration.alertSoon === true && first && first.time - now < SOON ? first : null;
-  const free = follow == null && (before.count ?? 0) < alertLimitFor(registration);
   let count = before.count ?? 0;
   let fire = null;
 
-  if (kept == null && candidate && candidate.time < registration.since + ARRIVING) {
-    follow = candidate.time;
-  } else if (soon && follow != null) {
-    if (followed && follow - now < ARRIVING) {
-      soon = false;
-      fire = { bus: followed.bus, time: follow, n: count, stage: "arr" };
-    }
-  } else if (candidate && free) {
-    count += 1;
-    follow = candidate.time;
-    fire = { bus: candidate.bus, time: candidate.time, n: count, stage: "arr" };
-  } else if (nearing && free) {
-    count += 1;
-    follow = nearing.time;
-    soon = true;
-    if (!(kept == null && nearing.time < registration.since + SOON)) {
-      fire = { bus: nearing.bus, time: nearing.time, n: count, stage: "soon" };
+  if (follow == null && first && first.time - now < leadWindow(leads[0])) {
+    const open = kept == null ? leads.filter((lead) => first.time >= registration.since + leadWindow(lead)) : leads;
+    if (open.length === 0) {
+      follow = first.time;
+    } else if (count < alertLimitFor(registration)) {
+      count += 1;
+      follow = first.time;
+      followed = first;
+      pending = open;
     }
   }
 
-  const alerts = soon ? { count, follow, soon: true } : { count, follow };
-  const changed = kept == null || kept.count !== count || (kept.follow ?? null) !== follow || (kept.soon === true) !== soon;
+  if (followed && pending.length) {
+    const due = pending.filter((lead) => follow - now < leadWindow(lead));
+    if (due.length) {
+      const lead = Math.min(...due);
+      pending = pending.filter((value) => !due.includes(value));
+      fire = { bus: followed.bus, time: follow, n: count, stage: lead === 0 ? "arr" : "soon", lead };
+    }
+  }
+
+  const alerts = pending.length ? { count, follow, pending } : { count, follow };
+  const same = (a, b) => a.length === b.length && a.every((value, index) => value === b[index]);
+  const changed = kept == null || kept.count !== count || (kept.follow ?? null) !== follow || !same(Array.isArray(kept.pending) ? kept.pending : [], pending);
   return { alerts, fire, changed };
 }
 
@@ -244,4 +257,4 @@ function nextStop(registration, services, now) {
   };
 }
 
-module.exports = { next, nextStop, arrivalAlert, ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
+module.exports = { next, nextStop, arrivalAlert, alertLeadsFor, LEADS, MAX_LEADS, ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };

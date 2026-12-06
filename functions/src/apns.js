@@ -143,6 +143,7 @@ function arrivalPayload({ registration, id, fire, operator, now }) {
   };
   const soon = fire.stage === "soon";
   const minutes = String(Math.max(1, Math.floor((fire.time - (now ?? fire.time)) / 60_000)));
+  arrival.lead = soon ? Number(fire.lead ?? 0) : 0;
   return {
     aps: {
       alert: {
@@ -164,7 +165,7 @@ function arrivalHeaders({ id, fire, now }) {
   const digest = crypto.createHash("sha256").update(id).digest("hex").slice(0, 16);
   return {
     "apns-expiration": String(fire.stage === "soon" ? Math.min(Math.floor(now / 1000) + ALERT_LIFETIME, Math.max(Math.ceil(fire.time / 1000), Math.floor(now / 1000) + 30)) : Math.floor(now / 1000) + ALERT_LIFETIME),
-    "apns-collapse-id": `${fire.stage === "soon" ? "soon" : "arr"}-${digest}-${fire.n}`,
+    "apns-collapse-id": `${fire.stage === "soon" ? `soon${Number(fire.lead ?? 0)}` : "arr"}-${digest}-${fire.n}`,
   };
 }
 
