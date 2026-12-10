@@ -643,3 +643,41 @@ test("alertFields keeps alertNext only with a valid token", () => {
   assert.equal(alertFields({ alertToken: null, alertNext: true }).alertNext, null);
   assert.equal(alertFields({ alertToken: ALERT_TOKEN, alertNext: "yes" }).alertNext, null);
 });
+
+test("an alert due after a quiet spell checks the Live Activity first, and a swiped one gets no alert and is removed", async () => {
+  const data = {
+    a: registration({
+      tracked: now + 40_000,
+      last: { arrival: now + 40_000, following: null, load: "SEA", vehicle: "SD" },
+      lastPushAt: now - 60_000,
+      alerts: { count: 0, follow: null },
+    }),
+  };
+  const sent = [];
+  const stats = await poll(data, arriving, recorder(sent, (push) => (push.pushType === "alert" ? { status: 200 } : { status: 410, reason: "Unregistered" })));
+  assert.deepEqual(kinds(sent), ["liveactivity"]);
+  assert.equal(data.a, undefined);
+  assert.equal(stats.alerts, 0);
+  assert.equal(stats.removed, 1);
+});
+
+test("an alert due after a quiet spell on a live activity pushes the update and then the alert", async () => {
+  const data = {
+    a: registration({
+      tracked: now + 40_000,
+      last: { arrival: now + 40_000, following: null, load: "SEA", vehicle: "SD" },
+      lastPushAt: now - 60_000,
+      alerts: { count: 0, follow: null },
+    }),
+  };
+  const sent = [];
+  await poll(data, arriving, recorder(sent));
+  assert.deepEqual(kinds(sent), ["liveactivity", "alert"]);
+  assert.equal(data.a.lastPushAt, now);
+});
+
+test("a Live Activity push that APNs reports dead removes the registration and its alert settings", async () => {
+  const data = { a: registration({ alertLeads: [2, 0], alertLimit: 3 }) };
+  await poll(data, arriving, recorder([], (push) => (push.pushType === "alert" ? { status: 200 } : { status: 400, reason: "BadDeviceToken" })));
+  assert.equal(data.a, undefined);
+});

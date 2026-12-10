@@ -4,6 +4,7 @@ const { payloadFor, arrivalPayload, arrivalHeaders, isGone } = require("./apns")
 const LTA_URL = "https://datamall2.mytransport.sg/ltaodataservice/v3/BusArrival";
 const LTA_CONCURRENCY = 24;
 const END_ATTEMPTS = 3;
+const PROBE_AFTER = 30_000;
 const ALERT_TIMEOUT = 5000;
 const REQUIRED = {
   bus: ["token", "service", "stopCode", "environment", "tracked", "since", "createdAt"],
@@ -135,6 +136,7 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
       const service = stop ? null : services.find((candidate) => candidate.ServiceNo === registration.service);
       const result = stop ? nextStop(registration, services, at) : next(registration, service, at);
       const fire = !stop && result.action !== "end" ? await commitArrivalAlert({ ref, id, registration, service, at, stats, log }) : null;
+      if (fire && result.action === "none" && at - (registration.lastPushAt ?? 0) >= PROBE_AFTER) result.action = "update";
       const sendAlert = () => fire && Promise.resolve().then(() => sendArrivalAlert({ ref, id, registration, service, fire, at, apns, stats, log, timeout: alertTimeout }));
       let alert = null;
       let gone = false;
