@@ -335,3 +335,68 @@ test("the arrived state carries no bus positions", () => {
   assert.equal(result.contentState.hasArrived, true);
   assert.equal("busLatitude" in result.contentState, false);
 });
+
+test("the first bus rolling over counts as one served and keeps the activity going", () => {
+  const first = now - 40_000;
+  const result = next(registration({ tracked: first, since: now - 600_000 }), { NextBus: bus(now + 240_000), NextBus2: bus(now + 900_000) }, now);
+  assert.equal(result.action, "update");
+  assert.equal(result.served, 1);
+  assert.equal(result.tracked, now + 240_000);
+});
+
+test("a slipping bus is not counted as served", () => {
+  const result = next(registration({ tracked: now - 20_000 }), { NextBus: bus(now + 90_000) }, now);
+  assert.equal(result.served, 0);
+  const steady = next(registration({ tracked: now + 200_000 }), { NextBus: bus(now + 260_000) }, now);
+  assert.equal(steady.served, 0);
+});
+
+test("the activity ends with the arrived state when the second bus arrives", () => {
+  const registered = registration({ tracked: now - 5_000, served: 1, since: now - 900_000 });
+  const result = next(registered, { NextBus: bus(now - 5_000), NextBus2: bus(now + 700_000) }, now);
+  assert.equal(result.action, "end");
+  assert.equal(result.contentState.hasArrived, true);
+  assert.equal(result.contentState.arrival, appleDate(now - 5_000));
+  assert.equal(result.dismissalDate, now + 120_000);
+  assert.equal("busLatitude" in result.contentState, false);
+});
+
+test("the second bus not yet arrived keeps the activity going", () => {
+  const registered = registration({ tracked: now + 100_000, served: 1 });
+  const result = next(registered, { NextBus: bus(now + 100_000) }, now);
+  assert.notEqual(result.action, "end");
+  assert.equal(result.served, 1);
+});
+
+test("the second bus ends it in the same poll that rolls over from the first", () => {
+  const result = next(registration({ tracked: now - 120_000, since: now - 900_000 }), { NextBus: bus(now - 10_000), NextBus2: bus(now + 600_000) }, now);
+  assert.equal(result.action, "end");
+  assert.equal(result.contentState.hasArrived, true);
+});
+
+test("the first bus arriving does not end the activity", () => {
+  const result = next(registration({ tracked: now - 5_000 }), { NextBus: bus(now - 5_000), NextBus2: bus(now + 700_000) }, now);
+  assert.equal(result.action, "update");
+  assert.equal(result.served, 0);
+});
+
+test("a registration from an older app build without a served count follows the same rule", () => {
+  const old = registration({ tracked: now - 5_000 });
+  assert.equal("served" in old, false);
+  assert.equal(next({ ...old, served: 1 }, { NextBus: bus(now - 5_000) }, now).action, "end");
+  assert.equal(next(old, { NextBus: bus(now - 5_000) }, now).action, "update");
+});
+
+test("the poller remembers the served count and ends the activity after the second bus", async () => {
+  const ref = memoryRef({ a: registration({ tracked: now - 40_000, since: now - 600_000 }) });
+  const sent = [];
+  const options = { ref, accountKey: "k", apns: { send: async (message) => { sent.push(message); return { status: 200 }; } }, now: () => now };
+  await pollRound({ ...options, fetcher: async () => [{ ServiceNo: "15", NextBus: bus(now + 240_000) }] });
+  assert.equal(ref.data.a.served, 1);
+  assert.equal(ref.data.a.tracked, now + 240_000);
+  const later = now + 250_000;
+  await pollRound({ ...options, now: () => later, fetcher: async () => [{ ServiceNo: "15", NextBus: bus(now + 240_000) }] });
+  assert.equal(ref.data.a, undefined);
+  assert.equal(sent.at(-1).payload.aps.event, "end");
+  assert.equal(sent.at(-1).payload.aps["content-state"].hasArrived, true);
+});

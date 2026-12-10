@@ -13,6 +13,8 @@ const FAR_POLL = 50_000;
 const STOP_BUSES = 5;
 const STOP_WINDOW = 20 * 60_000;
 const DEPARTED_AFTER = 30_000;
+const ROLLOVER_GAP = 60_000;
+const BUSES_SERVED = 2;
 const BLANK_TOLERANCE = 90_000;
 const STOP_SHIFT = 30_000;
 const ALERT_LIMIT = 3;
@@ -97,6 +99,26 @@ function next(registration, service, now) {
   }
 
   const [chosen, after] = list;
+  const rolled = registration.tracked != null
+    && registration.tracked < now - DEPARTED_AFTER
+    && chosen.time - registration.tracked > ROLLOVER_GAP;
+  const served = (registration.served ?? 0) + (rolled ? 1 : 0);
+  if (served >= BUSES_SERVED - 1 && now >= chosen.time) {
+    return {
+      action: "end",
+      tracked: chosen.time,
+      served: served + 1,
+      contentState: contentState({
+        arrival: chosen.time,
+        following: after?.time ?? null,
+        load: chosen.bus.Load || null,
+        vehicle: chosen.bus.Type || null,
+        since: Math.min(since, chosen.time),
+        hasArrived: true,
+      }),
+      dismissalDate: now + LINGERING,
+    };
+  }
   const snapshot = {
     arrival: chosen.time,
     following: after?.time ?? null,
@@ -133,6 +155,7 @@ function next(registration, service, now) {
     urgent,
     nextPollAt: nextPollAt(chosen.time, now),
     tracked: chosen.time,
+    served,
     last: snapshot,
     contentState: contentState({ ...snapshot, since: Math.min(since, chosen.time), hasArrived: false }),
     staleDate: staleDate(now),
@@ -276,4 +299,4 @@ function nextStop(registration, services, now) {
   };
 }
 
-module.exports = { next, nextStop, arrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
+module.exports = { BUSES_SERVED, next, nextStop, arrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
