@@ -292,3 +292,46 @@ test("a bus activity replaced by the subscriber's newer one ends and dismisses a
   assert.equal(result.action, "end");
   assert.equal(result.dismissalDate, now);
 });
+
+test("the push carries the tracked and following bus positions, rounded", () => {
+  const result = next(registration(), {
+    NextBus: bus(now + 120_000, { Latitude: "1.30412345", Longitude: "103.83201234" }),
+    NextBus2: bus(now + 320_000, { Latitude: "1.3011", Longitude: "103.8290" }),
+  }, now);
+  assert.equal(result.contentState.busLatitude, 1.30412);
+  assert.equal(result.contentState.busLongitude, 103.83201);
+  assert.equal(result.contentState.followingLatitude, 1.3011);
+  assert.equal(result.contentState.followingLongitude, 103.829);
+});
+
+test("a bus without a usable position sends none, and nothing is invented", () => {
+  const result = next(registration(), {
+    NextBus: bus(now + 120_000, { Latitude: "0", Longitude: "0" }),
+    NextBus2: bus(now + 320_000, { Latitude: "", Longitude: "" }),
+  }, now);
+  for (const key of ["busLatitude", "busLongitude", "followingLatitude", "followingLongitude"]) {
+    assert.equal(key in result.contentState, false);
+  }
+  const outside = next(registration(), { NextBus: bus(now + 120_000, { Latitude: "51.5", Longitude: "-0.1" }) }, now);
+  assert.equal("busLatitude" in outside.contentState, false);
+});
+
+test("a following position is sent only with a following bus", () => {
+  const result = next(registration(), { NextBus: bus(now + 120_000, { Latitude: "1.3", Longitude: "103.8" }) }, now);
+  assert.equal(result.contentState.busLatitude, 1.3);
+  assert.equal("followingLatitude" in result.contentState, false);
+});
+
+test("positions do not trigger a push on their own", () => {
+  const last = { arrival: now + 300_000, following: null, load: "SEA", vehicle: "SD", busPosition: { lat: 1.3, lng: 103.8 } };
+  const service = { NextBus: bus(now + 300_000, { Latitude: "1.31", Longitude: "103.81" }) };
+  assert.equal(next(registration({ last, lastPushAt: now - 30_000 }), service, now).action, "none");
+});
+
+test("the arrived state carries no bus positions", () => {
+  const last = { arrival: now + 5_000, following: null, load: "SEA", vehicle: "SD", busPosition: { lat: 1.3, lng: 103.8 } };
+  const result = next(registration({ last, tracked: now - 5_000 }), {}, now);
+  assert.equal(result.action, "end");
+  assert.equal(result.contentState.hasArrived, true);
+  assert.equal("busLatitude" in result.contentState, false);
+});

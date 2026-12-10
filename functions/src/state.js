@@ -1,3 +1,5 @@
+const { coordinate } = require("./geo");
+
 const REFERENCE_EPOCH = 978307200;
 
 const ARRIVED_WINDOW = 60_000;
@@ -44,12 +46,25 @@ function arrivals(service) {
     .sort((a, b) => a.time - b.time);
 }
 
-function contentState({ arrival, following, load, vehicle, since, hasArrived }) {
+function position(bus) {
+  const spot = bus && coordinate(bus.Latitude, bus.Longitude);
+  return spot ? { lat: Math.round(spot.lat * 1e5) / 1e5, lng: Math.round(spot.lng * 1e5) / 1e5 } : null;
+}
+
+function contentState({ arrival, following, load, vehicle, since, hasArrived, busPosition, followingPosition }) {
   const state = { since: appleDate(since), hasArrived };
   if (arrival != null) state.arrival = appleDate(arrival);
   if (following != null) state.following = appleDate(following);
   if (load) state.load = load;
   if (vehicle) state.vehicle = vehicle;
+  if (!hasArrived && busPosition) {
+    state.busLatitude = busPosition.lat;
+    state.busLongitude = busPosition.lng;
+  }
+  if (!hasArrived && following != null && followingPosition) {
+    state.followingLatitude = followingPosition.lat;
+    state.followingLongitude = followingPosition.lng;
+  }
   return state;
 }
 
@@ -87,6 +102,8 @@ function next(registration, service, now) {
     following: after?.time ?? null,
     load: chosen.bus.Load || null,
     vehicle: chosen.bus.Type || null,
+    busPosition: position(chosen.bus),
+    followingPosition: position(after?.bus),
   };
   const last = registration.last && {
     arrival: registration.last.arrival,
