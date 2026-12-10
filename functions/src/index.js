@@ -6,7 +6,7 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { defineSecret, defineString, defineInt } = require("firebase-functions/params");
 const { APNs, RecordingAPNs } = require("./apns");
 const { pollFor, pollRound, fetchStop } = require("./poller");
-const { proOwner } = require("./entitlement");
+const { proOwner, proCheck } = require("./entitlement");
 const { claim } = require("./owners");
 const { makeOpsHandler } = require("./ops");
 const { recordRun } = require("./stats");
@@ -71,9 +71,22 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
   const stop = request.body?.kind === "stop";
   const valid = ID.test(id ?? "") && TOKEN.test(token ?? "") && STOP.test(stopCode ?? "") && ["sandbox", "production"].includes(environment)
     && (stop ? Number.isFinite(expires) : SERVICE.test(service ?? "") && Number.isFinite(tracked) && Number.isFinite(since));
-  if (!valid) return response.status(400).send("bad registration");
-  const owner = emulated ? null : await proOwner(transaction);
-  if (!emulated && !owner) return response.status(403).send("not pro");
+  if (!valid) {
+    const failed = [
+      ID.test(id ?? "") ? null : "id",
+      TOKEN.test(token ?? "") ? null : "token",
+      STOP.test(stopCode ?? "") ? null : "stopCode",
+      ["sandbox", "production"].includes(environment) ? null : "environment",
+    ].filter(Boolean);
+    console.warn(`Registration refused 400 ${stop ? "stop" : "bus"}: ${failed.length ? failed.join(",") : "fields"}`);
+    return response.status(400).send("bad registration");
+  }
+  const check = emulated ? { owner: null } : await proCheck(transaction);
+  const owner = check.owner;
+  if (!emulated && !owner) {
+    console.warn(`Registration refused 403 ${stop ? "stop" : "bus"} ${environment}: ${check.reason}`);
+    return response.status(403).send("not pro");
+  }
   if (owner) await claim(owners(), activities(), owner, id);
 
   const ref = activities().child(id);
@@ -101,6 +114,7 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
     updatedAt: now,
     replaced: null,
   });
+  console.info(`Registration accepted ${stop ? "stop" : "bus"} ${environment}${existing ? " again" : ""}`);
   return response.status(204).end();
 });
 

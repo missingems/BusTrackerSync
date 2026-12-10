@@ -36,18 +36,35 @@ function owner(transaction) {
   return crypto.createHash("sha256").update(String(original)).digest("hex").slice(0, 32);
 }
 
-async function proOwner(signedTransaction, now = Date.now()) {
-  if (typeof signedTransaction !== "string" || signedTransaction.length > MAX_LENGTH) return null;
+async function proCheck(signedTransaction, now = Date.now()) {
+  if (typeof signedTransaction !== "string") return { owner: null, reason: "no transaction" };
+  if (signedTransaction.length > MAX_LENGTH) return { owner: null, reason: "transaction too long" };
   verifiers ??= makeVerifiers();
   for (const verifier of verifiers) {
+    let transaction;
     try {
-      const transaction = await verifier.verifyAndDecodeTransaction(signedTransaction);
-      return entitled(transaction, now) ? owner(transaction) : null;
+      transaction = await verifier.verifyAndDecodeTransaction(signedTransaction);
     } catch {
       continue;
     }
+    if (entitled(transaction, now)) {
+      const id = owner(transaction);
+      return id ? { owner: id, reason: null } : { owner: null, reason: "no original transaction id" };
+    }
+    return { owner: null, reason: refusal(transaction, now) };
   }
-  return null;
+  return { owner: null, reason: "transaction not verified" };
 }
 
-module.exports = { proOwner, owner, entitled, PRO_PRODUCT_IDS };
+function refusal(transaction, now) {
+  if (transaction?.bundleId !== BUNDLE_ID) return "other bundle";
+  if (!PRO_PRODUCT_IDS.has(transaction.productId)) return `product ${String(transaction.productId).slice(0, 80)}`;
+  if (transaction.revocationDate != null) return "revoked";
+  return "expired";
+}
+
+async function proOwner(signedTransaction, now = Date.now()) {
+  return (await proCheck(signedTransaction, now)).owner;
+}
+
+module.exports = { proOwner, proCheck, refusal, owner, entitled, PRO_PRODUCT_IDS };

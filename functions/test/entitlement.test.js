@@ -40,3 +40,15 @@ test("the owner is a stable hash of the original transaction", () => {
   assert.notEqual(owner(transaction({ originalTransactionId: "2000000987654321" })), first);
   assert.equal(owner(transaction()), null);
 });
+
+test("proCheck names why a registration is refused", async () => {
+  const { proCheck, refusal } = require("../src/entitlement");
+  assert.deepEqual(await proCheck(undefined, 0), { owner: null, reason: "no transaction" });
+  assert.deepEqual(await proCheck("x".repeat(20_000), 0), { owner: null, reason: "transaction too long" });
+  assert.deepEqual(await proCheck("a.b.c", 0), { owner: null, reason: "transaction not verified" });
+  const base = { bundleId: "sg.com.missingems.SGBusTime", productId: "sg.com.missingems.SGBusTime.pro.monthly" };
+  assert.equal(refusal({ ...base, bundleId: "other" }, 0), "other bundle");
+  assert.equal(refusal({ ...base, productId: "sg.com.missingems.SGBusTime.aura" }, 0), "product sg.com.missingems.SGBusTime.aura");
+  assert.equal(refusal({ ...base, revocationDate: 1 }, 0), "revoked");
+  assert.equal(refusal({ ...base, expiresDate: 1 }, 5), "expired");
+});
