@@ -1,5 +1,3 @@
-const { coordinate } = require("./geo");
-
 const REFERENCE_EPOCH = 978307200;
 
 const ARRIVED_WINDOW = 60_000;
@@ -14,6 +12,7 @@ const STOP_BUSES = 5;
 const STOP_WINDOW = 20 * 60_000;
 const DEPARTED_AFTER = 30_000;
 const ROLLOVER_GAP = 60_000;
+const ROLLOVER_APART = 90_000;
 const BUSES_SERVED = 2;
 const BLANK_TOLERANCE = 90_000;
 const STOP_SHIFT = 30_000;
@@ -48,25 +47,21 @@ function arrivals(service) {
     .sort((a, b) => a.time - b.time);
 }
 
-function position(bus) {
-  const spot = bus && coordinate(bus.Latitude, bus.Longitude);
-  return spot ? { lat: Math.round(spot.lat * 1e5) / 1e5, lng: Math.round(spot.lng * 1e5) / 1e5 } : null;
+function isNewBus({ previous, following, chosen, now }) {
+  const gap = chosen - previous;
+  if (!(gap > ROLLOVER_GAP)) return false;
+  if (following != null) {
+    return previous <= now + ROLLOVER_GAP && Math.abs(chosen - following) <= ROLLOVER_GAP;
+  }
+  return previous < now - DEPARTED_AFTER && gap > ROLLOVER_APART;
 }
 
-function contentState({ arrival, following, load, vehicle, since, hasArrived, busPosition, followingPosition }) {
+function contentState({ arrival, following, load, vehicle, since, hasArrived }) {
   const state = { since: appleDate(since), hasArrived };
   if (arrival != null) state.arrival = appleDate(arrival);
   if (following != null) state.following = appleDate(following);
   if (load) state.load = load;
   if (vehicle) state.vehicle = vehicle;
-  if (!hasArrived && busPosition) {
-    state.busLatitude = busPosition.lat;
-    state.busLongitude = busPosition.lng;
-  }
-  if (!hasArrived && following != null && followingPosition) {
-    state.followingLatitude = followingPosition.lat;
-    state.followingLongitude = followingPosition.lng;
-  }
   return state;
 }
 
@@ -100,9 +95,25 @@ function next(registration, service, now) {
 
   const [chosen, after] = list;
   const rolled = registration.tracked != null
-    && registration.tracked < now - DEPARTED_AFTER
-    && chosen.time - registration.tracked > ROLLOVER_GAP;
+    && isNewBus({ previous: registration.tracked, following: registration.trackedFollowing ?? null, chosen: chosen.time, now });
   const served = (registration.served ?? 0) + (rolled ? 1 : 0);
+  if (served >= BUSES_SERVED) {
+    const gone = rolled ? registration.tracked : chosen.time;
+    return {
+      action: "end",
+      tracked: gone,
+      served: served + 1,
+      contentState: contentState({
+        arrival: gone,
+        following: null,
+        load: (rolled ? registration.last?.load : chosen.bus.Load) || null,
+        vehicle: (rolled ? registration.last?.vehicle : chosen.bus.Type) || null,
+        since: Math.min(since, gone),
+        hasArrived: true,
+      }),
+      dismissalDate: now + LINGERING,
+    };
+  }
   if (served >= BUSES_SERVED - 1 && now >= chosen.time) {
     return {
       action: "end",
@@ -124,8 +135,6 @@ function next(registration, service, now) {
     following: after?.time ?? null,
     load: chosen.bus.Load || null,
     vehicle: chosen.bus.Type || null,
-    busPosition: position(chosen.bus),
-    followingPosition: position(after?.bus),
   };
   const last = registration.last && {
     arrival: registration.last.arrival,
@@ -155,6 +164,7 @@ function next(registration, service, now) {
     urgent,
     nextPollAt: nextPollAt(chosen.time, now),
     tracked: chosen.time,
+    following: after?.time ?? null,
     served,
     last: snapshot,
     contentState: contentState({ ...snapshot, since: Math.min(since, chosen.time), hasArrived: false }),
@@ -299,4 +309,4 @@ function nextStop(registration, services, now) {
   };
 }
 
-module.exports = { BUSES_SERVED, next, nextStop, arrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
+module.exports = { BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };

@@ -39,6 +39,15 @@ function patch(ref, id, token, values, guard) {
   });
 }
 
+const FOLLOWING_MOVE = 20_000;
+
+function followingMoved(result, registration) {
+  const was = registration.trackedFollowing ?? null;
+  const now = result.following ?? null;
+  if (was === null || now === null) return was !== now;
+  return Math.abs(was - now) >= FOLLOWING_MOVE;
+}
+
 const sameAlerts = (registration) => (current) =>
   (current.alerts?.count ?? null) === (registration.alerts?.count ?? null)
   && (current.alerts?.follow ?? null) === (registration.alerts?.follow ?? null)
@@ -147,8 +156,8 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
           due(nextPollAt ?? at);
           if (stop) {
             if (nextPollAt !== (registration.nextPollAt ?? null)) await patch(ref, id, registration.token, { nextPollAt });
-          } else if (result.tracked && (nextPollAt || registration.nextPollAt || result.tracked !== registration.tracked || (result.served ?? 0) !== (registration.served ?? 0))) {
-            await patch(ref, id, registration.token, { tracked: result.tracked, served: result.served ?? 0, nextPollAt });
+          } else if (result.tracked && (nextPollAt || registration.nextPollAt || result.tracked !== registration.tracked || (result.served ?? 0) !== (registration.served ?? 0) || followingMoved(result, registration))) {
+            await patch(ref, id, registration.token, { tracked: result.tracked, trackedFollowing: result.following ?? null, served: result.served ?? 0, nextPollAt });
           }
           return;
         }
@@ -187,7 +196,7 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
         }
         stats.updates += 1;
         due(nextPollAt ?? at);
-        const saved = stop ? { last: result.last } : { tracked: result.tracked, served: result.served ?? 0, last: result.last };
+        const saved = stop ? { last: result.last } : { tracked: result.tracked, trackedFollowing: result.following ?? null, served: result.served ?? 0, last: result.last };
         await patch(ref, id, registration.token, { ...saved, lastPushAt: at, nextPollAt });
       } catch (error) {
         stats.failures += 1;

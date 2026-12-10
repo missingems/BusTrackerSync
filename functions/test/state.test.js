@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { next, appleDate, staleDate, FAR_POLL } = require("../src/state");
+const { next, isNewBus, appleDate, staleDate, FAR_POLL } = require("../src/state");
 const crypto = require("node:crypto");
 const { APNs, payloadFor, isGone } = require("../src/apns");
 const { memoryRef } = require("./support/memory-ref");
@@ -293,49 +293,6 @@ test("a bus activity replaced by the subscriber's newer one ends and dismisses a
   assert.equal(result.dismissalDate, now);
 });
 
-test("the push carries the tracked and following bus positions, rounded", () => {
-  const result = next(registration(), {
-    NextBus: bus(now + 120_000, { Latitude: "1.30412345", Longitude: "103.83201234" }),
-    NextBus2: bus(now + 320_000, { Latitude: "1.3011", Longitude: "103.8290" }),
-  }, now);
-  assert.equal(result.contentState.busLatitude, 1.30412);
-  assert.equal(result.contentState.busLongitude, 103.83201);
-  assert.equal(result.contentState.followingLatitude, 1.3011);
-  assert.equal(result.contentState.followingLongitude, 103.829);
-});
-
-test("a bus without a usable position sends none, and nothing is invented", () => {
-  const result = next(registration(), {
-    NextBus: bus(now + 120_000, { Latitude: "0", Longitude: "0" }),
-    NextBus2: bus(now + 320_000, { Latitude: "", Longitude: "" }),
-  }, now);
-  for (const key of ["busLatitude", "busLongitude", "followingLatitude", "followingLongitude"]) {
-    assert.equal(key in result.contentState, false);
-  }
-  const outside = next(registration(), { NextBus: bus(now + 120_000, { Latitude: "51.5", Longitude: "-0.1" }) }, now);
-  assert.equal("busLatitude" in outside.contentState, false);
-});
-
-test("a following position is sent only with a following bus", () => {
-  const result = next(registration(), { NextBus: bus(now + 120_000, { Latitude: "1.3", Longitude: "103.8" }) }, now);
-  assert.equal(result.contentState.busLatitude, 1.3);
-  assert.equal("followingLatitude" in result.contentState, false);
-});
-
-test("positions do not trigger a push on their own", () => {
-  const last = { arrival: now + 300_000, following: null, load: "SEA", vehicle: "SD", busPosition: { lat: 1.3, lng: 103.8 } };
-  const service = { NextBus: bus(now + 300_000, { Latitude: "1.31", Longitude: "103.81" }) };
-  assert.equal(next(registration({ last, lastPushAt: now - 30_000 }), service, now).action, "none");
-});
-
-test("the arrived state carries no bus positions", () => {
-  const last = { arrival: now + 5_000, following: null, load: "SEA", vehicle: "SD", busPosition: { lat: 1.3, lng: 103.8 } };
-  const result = next(registration({ last, tracked: now - 5_000 }), {}, now);
-  assert.equal(result.action, "end");
-  assert.equal(result.contentState.hasArrived, true);
-  assert.equal("busLatitude" in result.contentState, false);
-});
-
 test("the first bus rolling over counts as one served and keeps the activity going", () => {
   const first = now - 40_000;
   const result = next(registration({ tracked: first, since: now - 600_000 }), { NextBus: bus(now + 240_000), NextBus2: bus(now + 900_000) }, now);
@@ -351,6 +308,58 @@ test("a slipping bus is not counted as served", () => {
   assert.equal(steady.served, 0);
 });
 
+test("a delayed bus whose estimate slips after its old time passed is the same bus", () => {
+  const registered = registration({ tracked: now - 40_000, trackedFollowing: now + 300_000, since: now - 600_000 });
+  const result = next(registered, { NextBus: bus(now + 60_000), NextBus2: bus(now + 300_000) }, now);
+  assert.equal(result.action, "update");
+  assert.equal(result.served, 0);
+  assert.equal(result.tracked, now + 60_000);
+  assert.equal(result.following, now + 300_000);
+});
+
+test("the following bus becoming the leader is a real rollover", () => {
+  const registered = registration({ tracked: now - 40_000, trackedFollowing: now + 300_000, since: now - 600_000 });
+  const result = next(registered, { NextBus: bus(now + 310_000), NextBus2: bus(now + 900_000) }, now);
+  assert.equal(result.action, "update");
+  assert.equal(result.served, 1);
+  assert.equal(result.tracked, now + 310_000);
+  assert.equal(result.following, now + 900_000);
+});
+
+test("a bus dropped from the feed just before its time is still counted as served", () => {
+  const registered = registration({ tracked: now + 20_000, trackedFollowing: now + 320_000, served: 0, since: now - 600_000 });
+  const result = next(registered, { NextBus: bus(now + 320_000), NextBus2: bus(now + 900_000) }, now);
+  assert.equal(result.served, 1);
+  assert.equal(result.action, "update");
+});
+
+test("a bus dropped from the feed long before its time is not counted as served", () => {
+  const registered = registration({ tracked: now + 500_000, trackedFollowing: now + 800_000 });
+  const result = next(registered, { NextBus: bus(now + 800_000) }, now);
+  assert.equal(result.served, 0);
+});
+
+test("two buses already served end the activity even when the third has not arrived", () => {
+  const registered = registration({ tracked: now - 40_000, trackedFollowing: now + 300_000, served: 1, since: now - 900_000, last: { arrival: now - 40_000, following: now + 300_000, load: "SDA", vehicle: "DD" } });
+  const result = next(registered, { NextBus: bus(now + 310_000), NextBus2: bus(now + 900_000) }, now);
+  assert.equal(result.action, "end");
+  assert.equal(result.contentState.hasArrived, true);
+  assert.equal(result.contentState.arrival, appleDate(now - 40_000));
+  assert.equal(result.contentState.load, "SDA");
+  assert.equal("following" in result.contentState, false);
+  assert.equal(result.dismissalDate, now + 120_000);
+});
+
+test("identity rules: slips, rollovers and drops decided without a stored following bus", () => {
+  const first = now - 40_000;
+  assert.equal(isNewBus({ previous: first, following: null, chosen: now + 40_000, now }), false);
+  assert.equal(isNewBus({ previous: first, following: null, chosen: now + 300_000, now }), true);
+  assert.equal(isNewBus({ previous: now - 10_000, following: null, chosen: now + 300_000, now }), false);
+  assert.equal(isNewBus({ previous: first, following: now + 300_000, chosen: now + 100_000, now }), false);
+  assert.equal(isNewBus({ previous: first, following: now + 300_000, chosen: now + 340_000, now }), true);
+  assert.equal(isNewBus({ previous: first, following: now + 300_000, chosen: first - 200_000, now }), false);
+});
+
 test("the activity ends with the arrived state when the second bus arrives", () => {
   const registered = registration({ tracked: now - 5_000, served: 1, since: now - 900_000 });
   const result = next(registered, { NextBus: bus(now - 5_000), NextBus2: bus(now + 700_000) }, now);
@@ -358,7 +367,6 @@ test("the activity ends with the arrived state when the second bus arrives", () 
   assert.equal(result.contentState.hasArrived, true);
   assert.equal(result.contentState.arrival, appleDate(now - 5_000));
   assert.equal(result.dismissalDate, now + 120_000);
-  assert.equal("busLatitude" in result.contentState, false);
 });
 
 test("the second bus not yet arrived keeps the activity going", () => {
@@ -399,4 +407,16 @@ test("the poller remembers the served count and ends the activity after the seco
   assert.equal(ref.data.a, undefined);
   assert.equal(sent.at(-1).payload.aps.event, "end");
   assert.equal(sent.at(-1).payload.aps["content-state"].hasArrived, true);
+});
+
+test("the poller remembers the following bus so a slip is not mistaken for a rollover", async () => {
+  const ref = memoryRef({ a: registration({ tracked: now + 60_000, since: now - 600_000 }) });
+  const sent = [];
+  const options = { ref, accountKey: "k", apns: { send: async (message) => { sent.push(message); return { status: 200 }; } }, now: () => now };
+  await pollRound({ ...options, fetcher: async () => [{ ServiceNo: "15", NextBus: bus(now + 60_000), NextBus2: bus(now + 360_000) }] });
+  assert.equal(ref.data.a.trackedFollowing, now + 360_000);
+  const later = now + 100_000;
+  await pollRound({ ...options, now: () => later, fetcher: async () => [{ ServiceNo: "15", NextBus: bus(later + 100_000), NextBus2: bus(now + 360_000) }] });
+  assert.equal(ref.data.a.served, 0);
+  assert.equal(ref.data.a.tracked, later + 100_000);
 });
