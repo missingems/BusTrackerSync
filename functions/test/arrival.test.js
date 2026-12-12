@@ -217,11 +217,11 @@ test("collapse id stays within 64 bytes for the longest activity id, and expiry 
 });
 
 test("alert fields are validated, and a bad one is dropped instead of rejecting", () => {
-  assert.deepEqual(alertFields({}), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null });
-  assert.deepEqual(alertFields(undefined), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null });
-  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, stopName: "  Orchard Stn ", alertLimit: 2 }), { alertToken: ALERT_TOKEN, stopName: "Orchard Stn", alertLimit: 2, alertSoon: null, alertLeads: null, alertNext: null });
-  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN }), { alertToken: ALERT_TOKEN, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null });
-  assert.deepEqual(alertFields({ alertToken: null, alertLimit: 2 }), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null });
+  assert.deepEqual(alertFields({}), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null, alertLeave: null, alertWalk: null });
+  assert.deepEqual(alertFields(undefined), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null, alertLeave: null, alertWalk: null });
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, stopName: "  Orchard Stn ", alertLimit: 2 }), { alertToken: ALERT_TOKEN, stopName: "Orchard Stn", alertLimit: 2, alertSoon: null, alertLeads: null, alertNext: null, alertLeave: null, alertWalk: null });
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN }), { alertToken: ALERT_TOKEN, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null, alertLeave: null, alertWalk: null });
+  assert.deepEqual(alertFields({ alertToken: null, alertLimit: 2 }), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null, alertLeave: null, alertWalk: null });
   for (const bad of ["xyz", "AB".repeat(40), "ab".repeat(101), "ab".repeat(31), 12, {}]) assert.equal(alertFields({ alertToken: bad, alertLimit: 2 }).alertToken, null);
   assert.equal(alertFields({ alertToken: "ab".repeat(32) }).alertToken, "ab".repeat(32));
   assert.equal(alertFields({ alertToken: "ab".repeat(100) }).alertToken, "ab".repeat(100));
@@ -680,4 +680,81 @@ test("a Live Activity push that APNs reports dead removes the registration and i
   const data = { a: registration({ alertLeads: [2, 0], alertLimit: 3 }) };
   await poll(data, arriving, recorder([], (push) => (push.pushType === "alert" ? { status: 200 } : { status: 400, reason: "BadDeviceToken" })));
   assert.equal(data.a, undefined);
+});
+
+test("alertLeave and alertWalk are kept together, only with a valid token, and bad values become null", () => {
+  const ok = { alertToken: ALERT_TOKEN, alertLeads: [10, 5, 0], alertNext: true, alertLeave: 5, alertWalk: 7 };
+  const kept = alertFields(ok);
+  assert.equal(kept.alertLeave, 5);
+  assert.equal(kept.alertWalk, 7);
+  assert.deepEqual(alertFields({ ...ok, alertToken: null }).alertLeave, null);
+  assert.deepEqual(alertFields({ ...ok, alertToken: null }).alertWalk, null);
+  assert.equal(alertFields({ ...ok, alertToken: "xyz" }).alertLeave, null);
+  for (const bad of [0, -1, 21, 1.5, "5", true, null, 4, 30]) assert.equal(alertFields({ ...ok, alertLeave: bad }).alertLeave, null);
+  for (const bad of [0, -1, 31, 2.5, "7", true, null, {}]) {
+    const result = alertFields({ ...ok, alertWalk: bad });
+    assert.equal(result.alertWalk, null);
+    assert.equal(result.alertLeave, null);
+    assert.equal(result.alertToken, ALERT_TOKEN);
+  }
+  assert.equal(alertFields({ ...ok, alertWalk: 1 }).alertWalk, 1);
+  assert.equal(alertFields({ ...ok, alertWalk: 30 }).alertWalk, 30);
+  assert.equal(alertFields({ ...ok, alertLeave: 10 }).alertLeave, 10);
+  assert.equal(alertFields({ ...ok, alertLeave: 0, alertLeads: [0, 5] }).alertLeave, null);
+  assert.equal(alertFields({ ...ok, alertLeave: 5, alertLeads: undefined }).alertLeave, null);
+  assert.equal(alertFields({ ...ok, alertLeave: undefined }).alertWalk, null);
+  assert.equal(alertFields({ ...ok, alertLeave: undefined }).alertLeads.length, 3);
+  const cleared = alertFields({ alertToken: ALERT_TOKEN, alertLeads: [10, 5, 0], alertNext: true });
+  assert.ok("alertLeave" in cleared && "alertWalk" in cleared);
+  assert.equal(cleared.alertLeave, null);
+  assert.equal(cleared.alertWalk, null);
+});
+
+const leaveFire = (extra = {}) => ({ bus: bus(now + 290_000), time: now + 290_000, n: 1, stage: "soon", lead: 5, next: [now + 500_000, now + 900_000], ...extra });
+const leaving = (extra = {}) => registration({ alertLeads: [10, 5, 0], alertLeave: 5, alertWalk: 7, ...extra });
+
+test("the leave reminder uses the Time to Leave keys with the walk and the polled minutes", () => {
+  const plain = arrivalPayload({ registration: leaving({ alertNext: null }), id: "abc-12345678", fire: leaveFire(), operator: "SBST", now });
+  assert.deepEqual(plain.aps.alert, { "title-loc-key": "ArrivalLeaveTitle", "title-loc-args": ["15"], "loc-key": "ArrivalLeaveBodyNext1", "loc-args": ["7", "Orchard Stn", "4"] });
+  assert.equal(plain.arrival.leave, true);
+  assert.equal(plain.arrival.walk, 7);
+  assert.equal(plain.arrival.stage, "soon");
+  assert.equal(plain.arrival.lead, 5);
+  assert.equal(plain.aps.category, "BUS_ARRIVING");
+  assert.equal(plain.aps["thread-id"], "arrival-abc-12345678");
+  assert.equal(plain.aps["interruption-level"], "time-sensitive");
+  const more = arrivalPayload({ registration: leaving({ alertNext: true }), id: "abc-12345678", fire: leaveFire(), operator: "SBST", now });
+  assert.deepEqual(more.aps.alert, { "title-loc-key": "ArrivalLeaveTitle", "title-loc-args": ["15"], "loc-key": "ArrivalLeaveBodyNext2", "loc-args": ["7", "Orchard Stn", "4", "8"] });
+  const coded = arrivalPayload({ registration: leaving({ alertNext: true, stopName: null }), id: "abc-12345678", fire: leaveFire(), operator: "SBST", now });
+  assert.deepEqual(coded.aps.alert["loc-args"], ["7", "83139", "4", "8"]);
+  const headers = arrivalHeaders({ id: "abc-12345678", fire: leaveFire(), now });
+  assert.ok(headers["apns-collapse-id"].startsWith("soon5-"));
+  assert.deepEqual(headers, arrivalHeaders({ id: "abc-12345678", fire: leaveFire(), now }));
+});
+
+test("a reminder that is not the leave lead, or an Arr alert, keeps the usual wording", () => {
+  const other = arrivalPayload({ registration: leaving({ alertNext: true }), id: "abc-12345678", fire: leaveFire({ time: now + 590_000, bus: bus(now + 590_000), lead: 10, next: [now + 700_000, now + 900_000] }), operator: "SBST", now });
+  assert.equal(other.aps.alert["title-loc-key"], "ArrivalSoonTitle");
+  assert.deepEqual(other.aps.alert["title-loc-args"], ["15", "9"]);
+  assert.equal(other.aps.alert["loc-key"], "ArrivalAlertBodyNext2");
+  assert.deepEqual(other.aps.alert["loc-args"], ["Orchard Stn", "11", "15"]);
+  assert.ok(!("leave" in other.arrival) && !("walk" in other.arrival));
+  const arr = arrivalPayload({ registration: leaving({ alertLeave: 0 }), id: "abc-12345678", fire: { bus: bus(now + 20_000), time: now + 20_000, n: 1, stage: "arr", lead: 0 }, operator: "SBST", now });
+  assert.equal(arr.aps.alert["title-loc-key"], "ArrivalAlertTitle");
+  assert.ok(!("leave" in arr.arrival));
+  const noWalk = arrivalPayload({ registration: leaving({ alertWalk: null }), id: "abc-12345678", fire: leaveFire(), operator: "SBST", now });
+  assert.equal(noWalk.aps.alert["title-loc-key"], "ArrivalSoonTitle");
+});
+
+test("a registration without the leave fields gets exactly the old payload", () => {
+  const fires = [leaveFire(), leaveFire({ lead: 10, time: now + 590_000 }), { bus: bus(now + 20_000), time: now + 20_000, n: 1, stage: "arr", lead: 0, next: [now + 200_000] }];
+  for (const fired of fires) {
+    for (const extra of [{}, { alertNext: true }, { alertNext: true, stopName: null }]) {
+      const old = arrivalPayload({ registration: registration({ alertLeads: [10, 5, 0], ...extra }), id: "abc-12345678", fire: fired, operator: "SBST", now });
+      const nulls = arrivalPayload({ registration: registration({ alertLeads: [10, 5, 0], alertLeave: null, alertWalk: null, ...extra }), id: "abc-12345678", fire: fired, operator: "SBST", now });
+      assert.equal(JSON.stringify(nulls), JSON.stringify(old));
+      assert.ok(!("leave" in old.arrival) && !("walk" in old.arrival));
+      assert.ok(!old.aps.alert["title-loc-key"].startsWith("ArrivalLeave"));
+    }
+  }
 });

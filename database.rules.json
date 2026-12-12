@@ -7,6 +7,8 @@
     "busStopRegions": { ".read": true },
     "serviceStops": { ".read": true },
     "serviceAlertSubscribers": { ".read": false, ".write": false },
-    "serviceAlertState": { ".read": false, ".write": false }
+    "serviceAlertState": { ".read": false, ".write": false },
+    "aiLinks": { ".read": false, ".write": false, ".indexOn": ["updatedAt", "revoking"] },
+    "aiPairing": { ".read": false, ".write": false, ".indexOn": ["createdAt"] }
   }
 }

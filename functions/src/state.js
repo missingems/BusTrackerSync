@@ -309,4 +309,4 @@ function nextStop(registration, services, now) {
   };
 }
 
-module.exports = { BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
+module.exports = { arrivals, BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };

@@ -89,41 +89,50 @@ function makeStartHandler({ starters, owners, activities, proOwner, fetchStop, m
       && (operatorCode == null || OPERATOR.test(operatorCode))
       && (destination == null || text(destination));
     if (!valid) return response.status(400).send("bad start");
-    if (at - (record.lastStartAt ?? 0) < START_GAP) return response.status(429).send("too soon");
 
-    let services;
-    try {
-      services = await fetchStop(stopCode);
-    } catch {
-      return response.status(502).send("arrivals unavailable");
-    }
-    const result = next(
-      { tracked: at + HORIZON, since: at, createdAt: at },
-      services.find((candidate) => candidate.ServiceNo === service),
-      at,
-    );
-    if (result.action !== "update") return response.status(409).json({ state: "nobus" });
-
-    await starters().child(starter).update({ lastStartAt: at });
-    const apns = makeAPNs();
-    let sent;
-    try {
-      sent = await apns.send({
-        token: record.token,
-        environment: record.environment,
-        payload: startPayload({ service, stopCode, stopName, road, operatorCode, destination }, result.contentState, at),
-        priority: 10,
-      });
-    } finally {
-      apns.close();
-    }
-    if (isDeadToken(sent)) {
-      await starters().child(starter).remove();
-      return response.status(404).send("unknown starter");
-    }
-    if (sent.status !== 200) return response.status(502).send("push failed");
+    const outcome = await startBus({ starters, starter, record, params: { stopCode, service, stopName, road, operatorCode, destination }, fetchStop, makeAPNs, at });
+    if (outcome === "too_soon") return response.status(429).send("too soon");
+    if (outcome === "unavailable") return response.status(502).send("arrivals unavailable");
+    if (outcome === "nobus") return response.status(409).json({ state: "nobus" });
+    if (outcome === "gone") return response.status(404).send("unknown starter");
+    if (outcome === "failed") return response.status(502).send("push failed");
     return response.status(200).json({ state: "started" });
   };
 }
 
-module.exports = { makeStartHandler, startPayload, ATTRIBUTES_TYPE };
+async function startBus({ starters, starter, record, params, fetchStop, makeAPNs, at }) {
+  if (at - (record.lastStartAt ?? 0) < START_GAP) return "too_soon";
+  let services;
+  try {
+    services = await fetchStop(params.stopCode);
+  } catch {
+    return "unavailable";
+  }
+  const result = next(
+    { tracked: at + HORIZON, since: at, createdAt: at },
+    services.find((candidate) => candidate.ServiceNo === params.service),
+    at,
+  );
+  if (result.action !== "update") return "nobus";
+
+  await starters().child(starter).update({ lastStartAt: at });
+  const apns = makeAPNs();
+  let sent;
+  try {
+    sent = await apns.send({
+      token: record.token,
+      environment: record.environment,
+      payload: startPayload(params, result.contentState, at),
+      priority: 10,
+    });
+  } finally {
+    apns.close();
+  }
+  if (isDeadToken(sent)) {
+    await starters().child(starter).remove();
+    return "gone";
+  }
+  return sent.status === 200 ? "started" : "failed";
+}
+
+module.exports = { makeStartHandler, startBus, startPayload, ATTRIBUTES_TYPE, STARTER_LIFETIME };

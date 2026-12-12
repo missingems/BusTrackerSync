@@ -11,6 +11,7 @@ function query(ref, key, filter = () => true, limit = Infinity) {
   return {
     endAt: (end) => query(ref, key, (value) => rank(value) <= end, limit),
     startAfter: (start) => query(ref, key, (value) => value != null && value > start, limit),
+    equalTo: (value) => query(ref, key, (child) => child === value, limit),
     limitToFirst: (count) => query(ref, key, filter, count),
     async get() {
       const entries = Object.entries(ref.data)

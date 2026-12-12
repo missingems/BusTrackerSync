@@ -13,6 +13,7 @@ const { recordRun } = require("./stats");
 const { makeSubscriptionHandler, fetchServiceAlerts, tick } = require("./serviceAlerts");
 const { fetchForecast, refreshForecasts, makeForecastHandler } = require("./crowdForecast");
 const { makeStartHandler } = require("./watchStart");
+const { makeAILinkHandler, makeRevoke, sweep } = require("./aiLink");
 const { alertFields } = require("./alertFields");
 
 initializeApp();
@@ -26,6 +27,9 @@ const APNS_TOPIC = defineString("APNS_TOPIC", { default: "sg.com.missingems.SGBu
 const POLL_SECONDS = defineInt("POLL_SECONDS", { default: 20 });
 const OPS_SECRET = defineSecret("OPS_SECRET");
 const OPS_ORIGINS = defineString("OPS_ORIGINS", { default: "https://missingems.github.io" });
+const AI_LINK_SECRET = defineSecret("AI_LINK_SECRET");
+const AI_WORKER_URL = defineString("AI_WORKER_URL", { default: "" });
+const AI_REMINDERS = defineString("AI_REMINDERS", { default: "off" });
 
 const emulated = process.env.FUNCTIONS_EMULATOR === "true";
 const activities = () => getDatabase().ref("liveActivities");
@@ -35,6 +39,8 @@ const alertSubscribers = () => getDatabase().ref("serviceAlertSubscribers");
 const alertState = () => getDatabase().ref("serviceAlertState");
 const crowdForecasts = () => getDatabase().ref("crowdForecast");
 const starters = () => getDatabase().ref("liveActivityStarters");
+const aiLinks = () => getDatabase().ref("aiLinks");
+const aiPairing = () => getDatabase().ref("aiPairing");
 
 async function record(rounds, started, error) {
   try {
@@ -224,6 +230,32 @@ exports.liveActivityStart = onRequest(
     makeAPNs: () => makeAPNs(),
     emulated,
   }),
+);
+
+const aiRevoke = makeRevoke({ url: () => AI_WORKER_URL.value(), secret: () => AI_LINK_SECRET.value() });
+
+exports.aiLink = onRequest(
+  { region: REGION, maxInstances: 10, secrets: [LTA_ACCOUNT_KEY, APNS_KEY, AI_LINK_SECRET] },
+  makeAILinkHandler({
+    links: aiLinks,
+    pairings: aiPairing,
+    starters,
+    proOwner,
+    fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
+    makeAPNs: () => makeAPNs(),
+    revoke: aiRevoke,
+    secret: () => AI_LINK_SECRET.value(),
+    reminders: () => AI_REMINDERS.value() === "on",
+    emulated,
+  }),
+);
+
+exports.sweepAILinks = onSchedule(
+  { region: REGION, schedule: "every 60 minutes", timeoutSeconds: 120, maxInstances: 1, secrets: [AI_LINK_SECRET] },
+  async () => {
+    const result = await sweep({ links: aiLinks, pairings: aiPairing, revoke: aiRevoke });
+    if (Object.values(result).some(Boolean)) console.log(JSON.stringify(result));
+  },
 );
 
 exports.ops = onRequest(

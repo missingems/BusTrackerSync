@@ -135,6 +135,8 @@ After deploying:
 
 A bus registration (`PUT liveActivity`) may also carry `alertToken` (the device's APNs token, 64 to 200 lowercase hex characters), `stopName` (truncated to 80 characters) and `alertLimit` (an integer 1 to 3, sent only with `alertToken`, default 3). A bad alert field never rejects the registration: an invalid `alertToken` turns alerts off, a non-string `stopName` is dropped, and an invalid `alertLimit` means the default. Without `alertToken` the registration never alerts, and a re-PUT without it turns alerts off. `pollLiveActivities` then sends an ordinary `alert` push (bundle id topic, priority 10, `interruption-level: time-sensitive`, category `BUS_ARRIVING`) each time a different bus turns "Arr" (under a minute away), up to `min(alertLimit, 3)` per registration. Progress is `alerts: {count, follow}` on the registration, saved (compare-and-set, and only while the registration still exists) before the push is sent, so an alert is sent at most once. The alert is sent after the Live Activity push, with a 5 second timeout. A bus that was already arriving when the activity started is skipped. Buses count as one while both are on the board; once the followed bus has left, the next bus is a different one. A dead alert token clears only `alertToken`. The payload carries an `arrival` object (`id`, `service`, `stopCode`, `eta`, `lat`/`lng` when LTA gives a position, `operator`, `load`, `type`, `visit`, `destination`, `n`).
 
+A registration may also carry `alertLeave` (an integer 1 to 20 that is one of the accepted `alertLeads`) and `alertWalk` (walking minutes, an integer 1 to 30). Each is kept only with a valid `alertToken`, `alertWalk` is kept only when `alertLeave` is, and `alertLeave` only when `alertWalk` is valid; anything else becomes null and never rejects the registration, and a re-PUT without them clears them. When the firing "soon" reminder is the `alertLeave` lead, the push uses the Time to Leave keys instead: title `ArrivalLeaveTitle` (args: service) and body `ArrivalLeaveBodyNext1` (args: walk, stop name or code, bus minutes) or, when a later bus is listed, `ArrivalLeaveBodyNext2` (the same plus that bus's minutes). All args are strings. The `arrival` object then also has `leave: true` and `walk`. Category, thread id, headers and every other reminder are unchanged, and registrations without these fields get the same payloads as before.
+
 ## Service alerts
 
 `pollServiceAlerts` pushes an ordinary alert to subscribed devices when LTA reports a train line disruption, and again when the line is back to normal.
@@ -211,3 +213,62 @@ These figures use list prices at the time of writing (CPU $0.000024/vCPU-s, memo
 - There is no global cap on activities. Registration needs a verified Pro purchase, and each owner holds one activity at a time; a new one ends the old.
 - Each round serves the stops that have waited longest first, so if a round runs long under load, no activity is starved.
 - Before launch, add App Check, or a shared secret in the app, so that strangers can't run up the LTA quota.
+
+## AI connector (aiLink)
+
+`aiLink` (HTTPS, `asia-southeast1`, `maxInstances` 10) lets a user's AI assistant read the bus stops they chose to share and send them a "time to leave" alert. The app talks to it directly. The `nextstop-ai` Worker talks to it with a signed request. The assistant never sees a token, a link id or a push payload text.
+
+**What it stores.** Everything is server-only (the rules deny client access).
+- `/aiLinks/{link}` holds the secret's SHA-256, the alert token, environment, Pro owner, starter id, `allow`, the shared favourites, leave rules, connected clients, counters, a pairing window (hashed code and expiry) and `updatedAt`. A link expires 45 days after its last `PUT`.
+- `/aiPairing/{request}` holds a pending authorisation request for 10 minutes (client name, host, state, wrong tries, `createdAt`). Entries named `code:<sha256>` map a live pairing code to its link, with `createdAt`.
+- Logs carry counts and reasons only. Never tokens, link ids, secrets, codes or favourites.
+
+**App routes.** JSON, every call carries `link` and, except the first `PUT`, `secret`. An unknown link and a wrong secret both get 404.
+- `PUT`: creates or replaces the link. Needs Pro (skipped in the emulator). Not Pro deletes the link and revokes it at the Worker, then replies 403 `not pro`. Bad input is 400 for the whole request.
+- `POST action: pair`: opens a 10 minute window and returns `{code, expires}`.
+- `POST action: request` with `request`: returns `{client, host, age}` for a pending request, so the app can show it. `age` is whole seconds. 404 for an unknown, decided or expired request. It needs no open window.
+- `POST action: approve | deny` with `request`: answers a request. `approve` closes the window, so a second approve gets 409. 409 also when no window is open.
+- `POST action: status`: clients, leave rules and whether a window is open.
+- `POST action: remove` with `grant`: forgets one client and revokes it at the Worker.
+- `DELETE` with a JSON body: deletes the link and revokes every grant. 204 even when the Worker is down. The link is then kept as a tombstone `{revoking: true}`. A new `PUT` for that link, or the sweep, retries the revoke.
+
+**Internal route.** A request with an `x-ai-signature: t=<unix seconds>,v1=<hex hmac-sha256(AI_LINK_SECRET, "w2f." + t + "." + raw body)>` header is an internal call. The revoke call back to the Worker signs `"f2w." + t + "." + body` the same way, so a signature can't be replayed in the other direction. A missing, bad or stale (over 60 s) signature gets 401. With no secret set, or one shorter than 32 characters, every internal call gets 401.
+- Ops: `pairing.create` (`request`, `client`, `host`), `pairing.status`, `pairing.redeem`, `grant.created`, `grant.removed`, and the tools `tool.list_favourites`, `tool.get_arrivals`, `tool.send_leave_alert`, `tool.start_live_activity`, `tool.set_leave_reminder`, `tool.list_leave_reminders` and `tool.delete_leave_reminder`.
+- The client name is cleaned on the server: letters, digits, spaces, dot and hyphen only, spaces collapsed, 24 characters at most, "Your AI" when nothing is left. `host` is kept only if it is 1 to 80 lowercase letters, digits, dots or hyphens, else null.
+- `pairing.redeem` checks the code's format first, and a malformed code does not use up a try. A request gets 5 wrong tries, then `locked`. A code that was already used, or whose window closed or ran out, gets `expired`. A successful redeem closes the window.
+- A stop saved with no services shares none.
+- A tool call whose link is unknown or expired, or whose grant is not a recorded client, gets `{error: "unlinked"}`.
+- The three leave-reminder tools answer `{error: "unavailable"}` unless the param `AI_REMINDERS` is `on` (default `off`).
+
+**Limits (per link).**
+- Reads: 60 an hour. Every LTA read made for a tool charges this budget, including the ones inside `send_leave_alert` and `start_live_activity`.
+- Leave alerts: 1 per 5 minutes and 8 a day. These are checked before LTA is read. A `no_bus` answer uses none of them.
+- Live Activity starts: 6 a day, plus the 15 s gap the watch start already has. A `no_bus` answer doesn't use a start, but it counts against 12 no-bus tries an hour. Over that, every start answers `rate_limited`.
+- Leave rule edits: 20 a day. At most 3 rules.
+- Days roll over at midnight in Singapore.
+- LTA is read at most once per stop per 20 s per instance.
+
+**Leave alerts.** The push is an `alert` to the link's alert token with loc-keys only (`AILeaveTitle`, `AILeaveBody`, `AILeaveBodyNext`, `AILeaveBodyWalk`, `AILeaveVia`), category `BUS_ARRIVING`, interruption level `active`, thread and collapse id `ai-<sha256(link) first 16>` and a 5 minute expiry. The `arrival` object carries `service`, `stopCode`, `eta` (Unix seconds) and `ai: true`. A dead alert token clears `alertToken` and the tool answers `alerts_off`. Leave rules are stored and listed, but nothing fires them yet. Firing them is a later poller stage (`leavePush`, `charge` and `shared` in `src/aiLink.js` are meant for it).
+
+**Sweep.** `sweepAILinks` (scheduled every 60 minutes, `maxInstances` 1, 120 s) uses indexed queries and handles at most 500 of each kind per run.
+- It deletes `/aiPairing` entries (requests and `code:` entries) older than 15 minutes.
+- It revokes the grants of links not refreshed for 45 days, then deletes them. If the revoke fails it leaves a tombstone.
+- It retries tombstones.
+
+**Settings Jun sets himself.** Nothing here is in the repo.
+1. The secret, with the same value in the Worker's `AI_LINK_SECRET`. Make it with `openssl rand -hex 32` and paste it at the prompt:
+
+```sh
+firebase functions:secrets:set AI_LINK_SECRET --project sgbustime-15b1c
+```
+
+2. The param `AI_WORKER_URL`: the Worker's base URL, with no trailing path. It has an empty default, so Firebase does not ask for it at deploy time. Add `AI_WORKER_URL=<url>` to `functions/.env.sgbustime-15b1c` before deploying. That file is tracked, so keep the line as a local change and don't commit it. Leave it empty and revokes fail, so deletes leave tombstones.
+3. The param `AI_REMINDERS`: leave it unset (`off`) until leave rules can fire. Set `AI_REMINDERS=on` in the same file to turn the reminder tools on.
+
+**Deploy (needs Jun's go-ahead).** Only these functions:
+
+```sh
+firebase deploy --only functions:live-activity:aiLink,functions:live-activity:sweepAILinks --project sgbustime-15b1c
+```
+
+Deploying the database rules is a separate step that also needs Jun's OK. `database.rules.json` adds `false` rules and `.indexOn` for `/aiLinks` (`updatedAt`, `revoking`) and `/aiPairing` (`createdAt`). The sweep's queries need those indexes live.

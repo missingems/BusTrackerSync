@@ -151,12 +151,22 @@ function arrivalPayload({ registration, id, fire, operator, now }) {
   const body = after.length
     ? { "loc-key": `${stopName ? "ArrivalAlertBodyNext" : "ArrivalAlertBodyCodeNext"}${after.length}`, "loc-args": [stopName ?? stopCode, ...after.map(String)] }
     : { "loc-key": stopName ? "ArrivalAlertBody" : "ArrivalAlertBodyCode", "loc-args": [stopName ?? stopCode] };
+  const walk = soon && Number.isInteger(registration.alertWalk) && registration.alertLeave === arrival.lead ? String(registration.alertWalk) : null;
+  if (walk) {
+    arrival.leave = true;
+    arrival.walk = registration.alertWalk;
+  }
+  const heading = walk
+    ? { "title-loc-key": "ArrivalLeaveTitle", "title-loc-args": [service] }
+    : { "title-loc-key": soon ? "ArrivalSoonTitle" : "ArrivalAlertTitle", "title-loc-args": soon ? [service, minutes] : [service] };
+  const lines = walk
+    ? { "loc-key": `ArrivalLeaveBodyNext${after.length ? 2 : 1}`, "loc-args": [walk, stopName ?? stopCode, minutes, ...after.slice(0, 1).map(String)] }
+    : body;
   return {
     aps: {
       alert: {
-        "title-loc-key": soon ? "ArrivalSoonTitle" : "ArrivalAlertTitle",
-        "title-loc-args": soon ? [service, minutes] : [service],
-        ...body,
+        ...heading,
+        ...lines,
       },
       sound: "default",
       category: "BUS_ARRIVING",
