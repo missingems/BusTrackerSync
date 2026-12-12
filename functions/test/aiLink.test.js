@@ -233,9 +233,9 @@ test("wrong secrets and unknown links get the same 404", async () => {
   assert.equal((await context.call("PATCH", {})).statusCode, 405);
 });
 
-test("links expire 45 days after the last PUT", async () => {
+test("links expire 90 days after the last PUT", async () => {
   const context = await linked();
-  context.clock.at += 45 * 24 * 3600 * 1000 + 1;
+  context.clock.at += 90 * 24 * 3600 * 1000 + 1;
   assert.equal((await context.call("POST", { link: LINK, secret: SECRET, action: "status" })).statusCode, 404);
   assert.deepEqual(await context.tool("tool.list_favourites"), { error: "unlinked" });
   assert.equal((await context.call("PUT", putBody())).statusCode, 204);
@@ -337,8 +337,8 @@ test("the sweep drops old pairing entries, revokes and deletes stale links, and 
   const other = `link-${"b".repeat(36)}`;
   const stale = `link-${"c".repeat(36)}`;
   const day = 24 * 3600 * 1000;
-  context.data.links.data[other] = { secretHash: "x", updatedAt: NOW - 44 * day, clients: { g: { name: "A" } } };
-  context.data.links.data[stale] = { secretHash: "y", updatedAt: NOW - 46 * day };
+  context.data.links.data[other] = { secretHash: "x", updatedAt: NOW - 89 * day, keepAt: NOW - 89 * day, clients: { g: { name: "A" } } };
+  context.data.links.data[stale] = { secretHash: "y", updatedAt: NOW - 91 * day, keepAt: NOW - 91 * day };
   context.data.pairings.data["old-request-0123456789abc"] = { client: "A", createdAt: NOW - 16 * 60_000, state: "pending" };
   context.data.pairings.data["new-request-0123456789abc"] = { client: "A", createdAt: NOW - 14 * 60_000, state: "pending" };
   context.data.pairings.data["code:aaaa"] = { link: LINK, expires: NOW, createdAt: NOW - 20 * 60_000 };
@@ -353,7 +353,7 @@ test("the sweep drops old pairing entries, revokes and deletes stale links, and 
   assert.ok(context.data.links.data[LINK]);
   assert.ok(context.data.links.data[other]);
   assert.deepEqual(revoked.at(-1), { link: stale });
-  context.data.links.data[other].updatedAt = NOW - 46 * day;
+  context.data.links.data[other].updatedAt = context.data.links.data[other].keepAt = NOW - 91 * day;
   context.data.pairings.data["old-request-0123456789abc"] = { createdAt: 1 };
   context.data.pairings.data["old-request-0123456789abd"] = { createdAt: 2 };
   assert.deepEqual(await run({ cap: 1 }), { pairings: 1, expired: 1, revoked: 0, pending: 0 });
@@ -651,6 +651,7 @@ test("send_leave_alert pushes loc-keys only, with the next buses", async () => {
       category: "BUS_ARRIVING",
       "thread-id": `ai-${digest}`,
       "interruption-level": "active",
+      "content-available": 1,
     },
     arrival: { service: "14", stopCode: "09037", eta: Math.round((NOW + 200_000) / 1000), ai: true },
   });
@@ -1066,4 +1067,92 @@ test("any device holding the secret can pair, answer requests, remove clients an
   assert.equal((await act({ action: "status" })).payload.owner, false);
   assert.equal((await context.call("DELETE", { link: LINK, secret: SECRET, device: OTHER })).statusCode, 204);
   assert.equal(context.record(), undefined);
+});
+
+const DAY_MS = 24 * 3600 * 1000;
+
+test("activity stamps usedAt and keepAt at most once an hour", async () => {
+  const context = await linked();
+  assert.equal(context.record().usedAt ?? null, null);
+  assert.equal(context.record().keepAt, NOW);
+  await context.tool("tool.list_favourites");
+  assert.equal(context.record().usedAt, NOW);
+  context.clock.at += 59 * 60_000;
+  await context.tool("tool.list_favourites");
+  assert.equal(context.record().usedAt, NOW);
+  assert.equal(context.record().keepAt, NOW);
+  context.clock.at += 2 * 60_000;
+  await context.tool("tool.list_favourites");
+  assert.equal(context.record().usedAt, context.clock.at);
+  assert.equal(context.record().keepAt, context.clock.at);
+  const stamped = context.record().usedAt;
+  context.clock.at += 2 * 3_600_000;
+  assert.deepEqual(await context.tool("tool.list_favourites", { grant: "g".repeat(24) }), { error: "unlinked" });
+  assert.equal(context.record().usedAt, stamped);
+});
+
+test("a push and a live start also count as use", async () => {
+  const alert = await linked();
+  await alert.tool("tool.send_leave_alert", { stop_code: "09037", service: "14" });
+  assert.equal(alert.record().usedAt, NOW);
+  const live = await linked();
+  await live.tool("tool.start_live_activity", { stop_code: "09037", service: "14" });
+  assert.equal(live.record().usedAt, NOW);
+});
+
+test("a PUT refreshes keepAt and keeps usedAt", async () => {
+  const context = await linked();
+  await context.tool("tool.list_favourites");
+  context.clock.at += 5 * DAY_MS;
+  await context.call("PUT", putBody());
+  assert.equal(context.record().usedAt, NOW);
+  assert.equal(context.record().keepAt, context.clock.at);
+  assert.equal(context.record().updatedAt, context.clock.at);
+});
+
+test("a link expires only when both the app's refresh and its last use are over 90 days old", async () => {
+  const context = await linked();
+  const status = async () => (await context.call("POST", { link: LINK, secret: SECRET, action: "status" })).statusCode;
+  context.record().updatedAt = NOW - 100 * DAY_MS;
+  context.record().usedAt = NOW - 10 * DAY_MS;
+  assert.ok((await context.tool("tool.list_favourites")).folders);
+  assert.equal(await status(), 200);
+  context.record().updatedAt = NOW - 100 * DAY_MS;
+  context.record().usedAt = NOW - 91 * DAY_MS;
+  assert.deepEqual(await context.tool("tool.list_favourites"), { error: "unlinked" });
+  assert.equal(await status(), 404);
+  context.record().updatedAt = NOW - 10 * DAY_MS;
+  context.record().usedAt = null;
+  assert.ok((await context.tool("tool.list_favourites")).folders);
+  context.record().updatedAt = NOW - 91 * DAY_MS;
+  context.record().usedAt = NOW - 89 * DAY_MS;
+  assert.ok((await context.tool("tool.list_favourites")).folders);
+});
+
+test("the sweep keeps a link an AI used yesterday and deletes one idle for 91 days", async () => {
+  const context = await linked();
+  const idle = `link-${"d".repeat(36)}`;
+  const legacy = `link-${"e".repeat(36)}`;
+  context.data.links.data[LINK].updatedAt = NOW - 200 * DAY_MS;
+  context.data.links.data[LINK].usedAt = NOW - DAY_MS;
+  context.data.links.data[LINK].keepAt = NOW - DAY_MS;
+  context.data.links.data[idle] = { secretHash: "x", updatedAt: NOW - 91 * DAY_MS, usedAt: NOW - 91 * DAY_MS, keepAt: NOW - 91 * DAY_MS };
+  context.data.links.data[legacy] = { secretHash: "y", updatedAt: NOW - 200 * DAY_MS, usedAt: NOW - DAY_MS };
+  const revoked = [];
+  const run = () => sweep({ links: () => context.data.links, pairings: () => context.data.pairings, ruleIndex: () => context.data.rules, revoke: async (body) => { revoked.push(body.link); }, now: () => NOW, log: { warn() {} } });
+  assert.deepEqual(await run(), { pairings: 0, expired: 1, revoked: 0, pending: 0 });
+  assert.deepEqual(revoked, [idle]);
+  assert.equal(context.data.links.data[idle], undefined);
+  assert.ok(context.data.links.data[LINK]);
+  assert.equal(context.data.links.data[legacy].keepAt, NOW - DAY_MS);
+  assert.deepEqual(await run(), { pairings: 0, expired: 0, revoked: 0, pending: 0 });
+  assert.deepEqual(revoked, [idle]);
+});
+
+test("a leave alert carries content-available so the app can refresh in the background", async () => {
+  const context = await linked();
+  await context.tool("tool.send_leave_alert", { stop_code: "09037", service: "14" });
+  assert.equal(context.pushes[0].payload.aps["content-available"], 1);
+  assert.ok(context.pushes[0].payload.aps.alert["title-loc-key"]);
+  assert.equal(leavePush({ link: LINK, service: "14", stopCode: "09037", stopName: "A", minutes: 1, eta: NOW, now: NOW }).payload.aps["content-available"], 1);
 });

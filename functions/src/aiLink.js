@@ -22,7 +22,8 @@ const REMINDER_OPS = ["tool.set_leave_reminder", "tool.list_leave_reminders", "t
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const ENVIRONMENTS = ["sandbox", "production"];
 
-const LINK_LIFETIME = 45 * 24 * 3600 * 1000;
+const LINK_LIFETIME = 90 * 24 * 3600 * 1000;
+const USED_EVERY = 3_600_000;
 const PAIR_WINDOW = 10 * 60 * 1000;
 const MAX_TRIES = 5;
 const SWEEP_PAIRING = 15 * 60 * 1000;
@@ -138,8 +139,18 @@ function shared(record, code, service) {
   return { name: matches[0].name, road: matches[0].road, services, walk: matches.find((stop) => stop.walk)?.walk ?? null };
 }
 
+const stamp = (record) => Math.max(record.updatedAt ?? 0, record.usedAt ?? 0);
+
 function alive(record, at) {
-  return Boolean(record) && !record.revoking && typeof record.secretHash === "string" && at - (record.updatedAt ?? 0) <= LINK_LIFETIME;
+  return Boolean(record) && !record.revoking && typeof record.secretHash === "string" && at - stamp(record) <= LINK_LIFETIME;
+}
+
+function touched(record, at) {
+  return at - (record.usedAt ?? 0) < USED_EVERY ? record : { ...record, usedAt: at, keepAt: Math.max(stamp(record), at) };
+}
+
+function markUsed(links, link, at) {
+  return links().child(link).transaction((current) => (current === null ? null : current.revoking || at - (current.usedAt ?? 0) < USED_EVERY ? undefined : touched(current, at)));
 }
 
 function known(record, grant, at) {
@@ -193,6 +204,7 @@ function leavePush({ link, service, stopCode, stopName, minutes, next = [], walk
         category: "BUS_ARRIVING",
         "thread-id": id,
         "interruption-level": "active",
+        "content-available": 1,
       },
       arrival: { service, stopCode, eta: Math.round(eta / 1000), ai: true },
     },
@@ -241,10 +253,14 @@ async function sweep({ links, pairings, ruleIndex, revoke, now = () => Date.now(
     const removed = await links().child(link).transaction((current) => (current === null || still(current) ? null : undefined));
     return removed.committed;
   };
-  const expired = (await links().orderByChild("updatedAt").endAt(at - LINK_LIFETIME).limitToFirst(cap).get()).val() ?? {};
+  const expired = (await links().orderByChild("keepAt").endAt(at - LINK_LIFETIME).limitToFirst(cap).get()).val() ?? {};
   for (const [link, record] of Object.entries(expired)) {
     if (record?.revoking) continue;
-    const old = (current) => !((current.updatedAt ?? 0) > at - LINK_LIFETIME) && !current.revoking;
+    const old = (current) => !(stamp(current) > at - LINK_LIFETIME) && !current.revoking;
+    if (!old(record)) {
+      await links().child(link).transaction((current) => (current === null ? null : current.keepAt === undefined && !current.revoking ? { ...current, keepAt: stamp(current) } : undefined));
+      continue;
+    }
     const ids = Object.keys(record?.rules ?? {});
     if (await finish(link, old)) {
       result.expired += 1;
@@ -314,7 +330,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
       const done = apply(current);
       if (!done.record) return done;
       const clients = { ...done.record.clients, [grant]: { ...done.record.clients[grant], lastUsedAt: at } };
-      return { out: done.out, record: { ...done.record, clients } };
+      return { out: done.out, record: touched({ ...done.record, clients }, at) };
     });
   }
 
@@ -403,6 +419,8 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
         clients: base?.clients ?? null,
         counters: base?.counters ?? null,
         pairing: base?.pairing ?? null,
+        usedAt: base?.usedAt ?? null,
+        keepAt: at,
         updatedAt: at,
       };
       const rules = Object.fromEntries(Object.entries(base?.rules ?? {}).filter(([, rule]) => shared(next, rule.stopCode, rule.service)));
@@ -855,4 +873,4 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
   };
 }
 
-module.exports = { makeAILinkHandler, makeRevoke, sweep, dropIndex, leavePush, charge, refund, shared, favouritesFrom, signature, verified, alive, LINK_LIFETIME };
+module.exports = { makeAILinkHandler, makeRevoke, sweep, dropIndex, markUsed, leavePush, charge, refund, shared, favouritesFrom, signature, verified, alive, LINK_LIFETIME };

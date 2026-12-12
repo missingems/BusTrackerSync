@@ -8,7 +8,7 @@
     "serviceStops": { ".read": true },
     "serviceAlertSubscribers": { ".read": false, ".write": false },
     "serviceAlertState": { ".read": false, ".write": false },
-    "aiLinks": { ".read": false, ".write": false, ".indexOn": ["updatedAt", "revoking"] },
+    "aiLinks": { ".read": false, ".write": false, ".indexOn": ["keepAt", "revoking"] },
     "aiRules": { ".read": false, ".write": false, ".indexOn": ["pend"] },
     "aiPairing": { ".read": false, ".write": false, ".indexOn": ["createdAt"] }
   }

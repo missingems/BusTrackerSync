@@ -1,7 +1,7 @@
 const { arrivals } = require("./state");
 const { inPool } = require("./poller");
 const { isGone } = require("./apns");
-const { alive, shared, leavePush, dropIndex } = require("./aiLink");
+const { alive, shared, leavePush, dropIndex, markUsed } = require("./aiLink");
 
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -172,6 +172,7 @@ async function pollAIRules({ links, ruleIndex, fetchStop, makeAPNs, now = () => 
     }
     if (sent.status === 200) {
       stats.fired += 1;
+      await markUsed(links, rule.link, at).catch(() => {});
       return;
     }
     stats.failed += 1;

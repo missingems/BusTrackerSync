@@ -322,7 +322,7 @@ test("a rule is deleted when its link, grant or sharing is gone", async () => {
   const cases = {
     "link missing": (context) => { delete context.data.links.data[LINK]; },
     "link revoking": (context) => { context.data.links.data[LINK] = { revoking: true, updatedAt: context.clock.at }; },
-    "link expired": (context) => { context.link().updatedAt = context.clock.at - 46 * DAY; },
+    "link expired": (context) => { context.link().updatedAt = context.link().usedAt = context.clock.at - 91 * DAY; },
     "grant missing": (context) => { delete context.link().clients[G1]; },
     "stop unshared": (context) => { context.link().favourites = { folders: [] }; },
     "service unshared": (context) => { context.link().favourites.folders[0].stops[0].services = ["174"]; },
@@ -428,12 +428,12 @@ test("a PUT that no longer shares a stop or service deletes those rules", async 
   assert.equal(context.link().rules, null);
 });
 
-test("the 45 day sweep and its tombstones delete the rules", async () => {
+test("the 90 day sweep and its tombstones delete the rules", async () => {
   for (const fail of [false, true]) {
     const context = await setup();
     await context.rule();
     await context.rule({ service: "174" }, G2);
-    context.link().updatedAt = context.clock.at - 46 * DAY;
+    context.link().updatedAt = context.link().usedAt = context.link().keepAt = context.clock.at - 91 * DAY;
     const result = await sweep({ links: () => context.data.links, pairings: () => context.data.pairings, ruleIndex: () => context.data.rules, revoke: async () => { if (fail) throw new Error("down"); }, now: () => context.clock.at, log: { warn() {} } });
     assert.equal(result.expired, fail ? 0 : 1);
     assert.deepEqual(context.data.rules.data, {}, `fail ${fail}`);
@@ -649,7 +649,7 @@ test("the APNs client and payload are built before the day is claimed", async ()
 test("a sweep that loses the race to a refresh keeps the rules", async () => {
   const context = await setup();
   await context.rule();
-  context.link().updatedAt = context.clock.at - 46 * DAY;
+  context.link().updatedAt = context.link().usedAt = context.link().keepAt = context.clock.at - 91 * DAY;
   context.data.links.beforeWrite = async (id) => { context.data.links.data[id].updatedAt = context.clock.at; };
   const result = await sweep({ links: () => context.data.links, pairings: () => context.data.pairings, ruleIndex: () => context.data.rules, revoke: async () => {}, now: () => context.clock.at, log: { warn() {} } });
   assert.equal(result.expired, 0);
@@ -664,4 +664,23 @@ test("with AI_REMINDERS off the tick returns before touching the database", asyn
   assert.deepEqual(stats, { skipped: true });
   assert.deepEqual(context.fetches, []);
   assert.deepEqual(context.pushes, []);
+});
+
+test("a rule push carries content-available and counts as use, at most once an hour", async () => {
+  const context = await setup();
+  await context.rule();
+  context.link().usedAt = null;
+  context.link().keepAt = 1;
+  await context.tick();
+  assert.equal(context.pushes[0].payload.aps["content-available"], 1);
+  assert.equal(context.link().usedAt, context.clock.at);
+  assert.equal(context.link().keepAt, context.clock.at);
+
+  const recent = await setup();
+  await recent.rule();
+  const stamped = recent.clock.at - 10 * 60_000;
+  recent.link().usedAt = stamped;
+  await recent.tick();
+  assert.equal(recent.pushes.length, 1);
+  assert.equal(recent.link().usedAt, stamped);
 });
