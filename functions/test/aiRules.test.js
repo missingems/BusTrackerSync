@@ -10,6 +10,7 @@ const LINK = `link-${"a".repeat(36)}`;
 const SECRET = `secret-${"x".repeat(40)}`;
 const AI = `ai-link-secret-${"k".repeat(30)}`;
 const TOKEN = "ab".repeat(40);
+const DEVICE = "device-0001-abcdefgh";
 const G1 = "grant-0001-abcdef";
 const G2 = "grant-0002-abcdef";
 const DAY = 24 * 3600 * 1000;
@@ -25,7 +26,7 @@ const favourites = {
   }],
 };
 
-const putBody = (extra = {}) => ({ link: LINK, secret: SECRET, alertToken: TOKEN, environment: "production", transaction: "pro", starter: null, allow: { alerts: true, live: true }, favourites, ...extra });
+const putBody = (extra = {}) => ({ link: LINK, secret: SECRET, alertToken: TOKEN, environment: "production", transaction: "pro", starter: null, device: DEVICE, allow: { alerts: true, live: true }, favourites, ...extra });
 
 function fakeResponse() {
   const response = { statusCode: 200, payload: undefined };

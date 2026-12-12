@@ -11,6 +11,7 @@ const AI = `ai-link-secret-${"k".repeat(30)}`;
 const STARTER = "0f8fad5b-d9cb-469f-a165-70867728950e";
 const TOKEN = "ab".repeat(40);
 const PUSH_TOKEN = "cd".repeat(40);
+const DEVICE = "device-0001-abcdefgh";
 const GRANT = "grant-0001-abcdef";
 const REQUEST = "request-0123456789abcdef";
 const sha = (value) => crypto.createHash("sha256").update(value).digest("hex");
@@ -22,7 +23,7 @@ const favourites = {
   ],
 };
 
-const putBody = (extra = {}) => ({ link: LINK, secret: SECRET, alertToken: TOKEN, environment: "production", transaction: "pro", starter: STARTER, allow: { alerts: true, live: true }, favourites, ...extra });
+const putBody = (extra = {}) => ({ link: LINK, secret: SECRET, alertToken: TOKEN, environment: "production", transaction: "pro", starter: STARTER, device: DEVICE, allow: { alerts: true, live: true }, favourites, ...extra });
 
 function fakeResponse() {
   const response = { statusCode: 200, payload: undefined };
@@ -141,6 +142,10 @@ test("PUT validates the whole request", async () => {
     "no favourites": { favourites: undefined },
     "no folders": { favourites: {} },
     "bad link": { link: "short" },
+    "no device": { device: undefined },
+    "short device": { device: "short" },
+    "bad device": { device: "device with spaces!!" },
+    "bad takeover": { takeover: "yes" },
     "short secret": { secret: "short" },
     "bad token": { alertToken: "xyz" },
     "bad environment": { environment: "beta" },
@@ -966,4 +971,99 @@ test("leave-reminder tools answer unavailable while AI_REMINDERS is off", async 
   assert.ok((await context.tool("tool.list_favourites")).folders);
   context.state.reminders = true;
   assert.ok((await context.tool("tool.set_leave_reminder", rule)).id);
+});
+
+const OTHER = "device-0002-abcdefgh";
+const NEW_TOKEN = "ef".repeat(40);
+
+test("a new link stores the device as its owner, and the same device updates normally", async () => {
+  const context = setup();
+  assert.equal((await context.call("PUT", putBody())).statusCode, 204);
+  assert.equal(context.record().device, DEVICE);
+  assert.equal((await context.call("PUT", putBody({ alertToken: NEW_TOKEN }))).statusCode, 204);
+  assert.equal(context.record().alertToken, NEW_TOKEN);
+  assert.equal((await context.call("PUT", putBody({ takeover: true }))).statusCode, 204);
+  assert.equal(context.record().device, DEVICE);
+});
+
+test("another device without takeover gets 409 and nothing changes", async () => {
+  const context = await linked();
+  const before = structuredClone(context.data.links.data);
+  context.clock.at += 60_000;
+  const response = await context.call("PUT", putBody({ device: OTHER, alertToken: NEW_TOKEN, allow: { alerts: false, live: false }, favourites: { folders: [] } }));
+  assert.equal(response.statusCode, 409);
+  assert.deepEqual(response.payload, { error: "other_device" });
+  assert.deepEqual(context.data.links.data, before);
+  const free = await context.call("PUT", putBody({ device: OTHER, transaction: "free" }));
+  assert.equal(free.statusCode, 409);
+  assert.deepEqual(context.data.links.data, before);
+  assert.deepEqual(context.revokes, []);
+  assert.equal((await context.call("PUT", putBody({ device: OTHER, secret: `other-${"y".repeat(40)}`, takeover: true }))).statusCode, 404);
+  assert.deepEqual(context.data.links.data, before);
+});
+
+test("takeover moves the tokens and snapshot, keeps clients, and drops unshared rules", async () => {
+  const context = await linked();
+  await context.tool("tool.set_leave_reminder", { stop_code: "09037", service: "14", days: ["mon"], from: "07:30", to: "08:00" });
+  await context.tool("tool.set_leave_reminder", { stop_code: "09037", service: "174", days: ["mon"], from: "07:30", to: "08:00" });
+  await context.tool("tool.set_leave_reminder", { stop_code: "83139", service: "8", days: ["mon"], from: "07:30", to: "08:00", walk_minutes: 6 });
+  const narrowed = { folders: [{ name: "Mine", stops: [{ code: "09037", name: "Orchard Stn", road: "Orchard Blvd", services: ["14"], walk: 5 }] }] };
+  const response = await context.call("PUT", putBody({ device: OTHER, takeover: true, alertToken: NEW_TOKEN, environment: "sandbox", starter: null, favourites: narrowed }));
+  assert.equal(response.statusCode, 204);
+  const stored = context.record();
+  assert.equal(stored.device, OTHER);
+  assert.equal(stored.alertToken, NEW_TOKEN);
+  assert.equal(stored.environment, "sandbox");
+  assert.equal(stored.starter, null);
+  assert.equal(stored.favourites.folders[0].name, "Mine");
+  assert.deepEqual(Object.keys(stored.clients), [GRANT]);
+  assert.deepEqual(Object.keys(stored.rules), ["rule1"]);
+  assert.deepEqual(Object.keys(context.data.rules.data), ["rule1"]);
+  assert.equal((await context.call("PUT", putBody())).statusCode, 409);
+  assert.deepEqual(await context.tool("tool.list_favourites"), { folders: [{ name: "Mine", stops: [{ stop_code: "09037", stop_name: "Orchard Stn", road: "Orchard Blvd", services: ["14"], walk_minutes: 5 }] }] });
+});
+
+test("pushes after a takeover go to the new token only", async () => {
+  const context = await linked();
+  await context.call("PUT", putBody({ device: OTHER, takeover: true, alertToken: NEW_TOKEN }));
+  assert.equal((await context.tool("tool.send_leave_alert", { stop_code: "09037", service: "14" })).sent, true);
+  assert.deepEqual(context.pushes.map((push) => push.token), [NEW_TOKEN]);
+});
+
+test("a link stored without a device adopts the first PUT's device", async () => {
+  const context = await linked();
+  delete context.record().device;
+  assert.equal((await context.call("PUT", putBody({ device: OTHER }))).statusCode, 204);
+  assert.equal(context.record().device, OTHER);
+  assert.equal((await context.call("PUT", putBody())).statusCode, 409);
+});
+
+test("status says whether the asking device is the owner, and never shows the device id", async () => {
+  const context = await linked();
+  const status = async (extra) => (await context.call("POST", { link: LINK, secret: SECRET, action: "status", ...extra })).payload;
+  assert.equal((await status({ device: DEVICE })).owner, true);
+  assert.equal((await status({ device: OTHER })).owner, false);
+  assert.equal("owner" in (await status({})), false);
+  assert.equal("owner" in (await status({ device: "bad" })), false);
+  assert.ok(!JSON.stringify(await status({ device: OTHER })).includes(DEVICE));
+  await context.call("PUT", putBody({ device: OTHER, takeover: true }));
+  assert.equal((await status({ device: DEVICE })).owner, false);
+  assert.equal((await status({ device: OTHER })).owner, true);
+});
+
+test("any device holding the secret can pair, answer requests, remove clients and delete, without changing the owner", async () => {
+  const context = await linked();
+  const act = (extra) => context.call("POST", { link: LINK, secret: SECRET, device: OTHER, ...extra });
+  assert.equal((await act({ action: "pair" })).statusCode, 200);
+  await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude", host: "claude.ai" });
+  assert.equal((await act({ action: "request", request: REQUEST })).statusCode, 200);
+  assert.equal((await act({ action: "approve", request: REQUEST })).statusCode, 204);
+  const second = `second-request-${"s".repeat(10)}`;
+  await context.internal({ op: "pairing.create", request: second, client: "Other" });
+  assert.equal((await act({ action: "deny", request: second })).statusCode, 204);
+  assert.equal((await act({ action: "remove", grant: GRANT })).statusCode, 204);
+  assert.equal(context.record().device, DEVICE);
+  assert.equal((await act({ action: "status" })).payload.owner, false);
+  assert.equal((await context.call("DELETE", { link: LINK, secret: SECRET, device: OTHER })).statusCode, 204);
+  assert.equal(context.record(), undefined);
 });

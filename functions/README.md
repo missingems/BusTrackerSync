@@ -219,17 +219,18 @@ These figures use list prices at the time of writing (CPU $0.000024/vCPU-s, memo
 `aiLink` (HTTPS, `asia-southeast1`, `maxInstances` 10) lets a user's AI assistant read the bus stops they chose to share and send them a "time to leave" alert. The app talks to it directly. The `nextstop-ai` Worker talks to it with a signed request. The assistant never sees a token, a link id or a push payload text.
 
 **What it stores.** Everything is server-only (the rules deny client access).
-- `/aiLinks/{link}` holds the secret's SHA-256, the alert token, environment, Pro owner, `proUntil`, starter id, `allow`, the shared favourites, leave rules, connected clients, counters, a pairing window (hashed code and expiry) and `updatedAt`. A link expires 45 days after its last `PUT`.
+- `/aiLinks/{link}` holds the secret's SHA-256, the alert token, environment, Pro owner, owning `device`, `proUntil`, starter id, `allow`, the shared favourites, leave rules, connected clients, counters, a pairing window (hashed code and expiry) and `updatedAt`. A link expires 45 days after its last `PUT`.
 - `/aiRules/{id}` is the flat index of leave rules, described under Leave rules.
 - `/aiPairing/{request}` holds a pending authorisation request for 10 minutes (client name, host, state, wrong tries, `createdAt`). Entries named `code:<sha256>` map a live pairing code to its link, with `createdAt`.
 - Logs carry counts and reasons only. Never tokens, link ids, secrets, codes or favourites.
 
 **App routes.** JSON, every call carries `link` and, except the first `PUT`, `secret`. An unknown link and a wrong secret both get 404.
-- `PUT`: creates or replaces the link. Needs Pro (skipped in the emulator). Not Pro deletes the link and revokes it at the Worker, then replies 403 `not pro`. Bad input is 400 for the whole request.
+- `PUT`: creates or replaces the link. It carries a required `device` (a per-install id, 16 to 64 of `A-Za-z0-9_-`) and an optional `takeover: true`. Several devices on one Apple ID can hold the same link and secret, but one device owns it: its token gets the alerts and its favourites are the snapshot. The owner `PUT`s as usual. Another device without `takeover` gets 409 `{error: "other_device"}` and nothing changes. With `takeover` it becomes the owner: the snapshot, alert token, environment and starter are replaced, clients and rules are kept, and rules that are no longer shared are deleted. A link stored with no device adopts the first `PUT`'s device. Needs Pro (skipped in the emulator). Not Pro deletes the link and revokes it at the Worker, then replies 403 `not pro`. Bad input is 400 for the whole request.
 - `POST action: pair`: opens a 10 minute window and returns `{code, expires}`.
 - `POST action: request` with `request`: returns `{client, host, age}` for a pending request, so the app can show it. `age` is whole seconds. 404 for an unknown, decided or expired request. It needs no open window.
 - `POST action: approve | deny` with `request`: answers a request. `approve` closes the window, so a second approve gets 409. 409 also when no window is open.
-- `POST action: status`: clients, leave rules and whether a window is open.
+- `POST action: status`: clients, leave rules and whether a window is open. With a valid `device` in the request it also returns `owner: true | false`. The stored device id is never returned.
+- `pair`, `request`, `approve`, `deny`, `remove` and `DELETE` work from any device that holds the secret and never change the owner.
 - `POST action: remove` with `grant`: forgets one client and revokes it at the Worker.
 - `DELETE` with a JSON body: deletes the link and revokes every grant. 204 even when the Worker is down. The link is then kept as a tombstone `{revoking: true}`. A new `PUT` for that link, or the sweep, retries the revoke.
 

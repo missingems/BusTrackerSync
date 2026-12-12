@@ -8,6 +8,7 @@ const LINK = /^[A-Za-z0-9-]{32,64}$/;
 const STARTER = /^[A-Za-z0-9-]{32,64}$/;
 const REQUEST = /^[A-Za-z0-9_-]{20,64}$/;
 const GRANT = /^[A-Za-z0-9_-]{1,128}$/;
+const DEVICE = /^[A-Za-z0-9_-]{16,64}$/;
 const RULE_ID = /^[A-Za-z0-9_-]{1,32}$/;
 const STOP = /^\d{5}$/;
 const SERVICE = /^[0-9A-Za-z]{1,5}$/;
@@ -346,10 +347,10 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
   }
 
   async function put(body, response, at) {
-    const { link, secret: given, alertToken, environment, transaction, starter, allow } = body;
+    const { link, secret: given, alertToken, environment, transaction, starter, allow, device, takeover } = body;
     const favourites = favouritesFrom(body.favourites);
     const valid = LINK.test(link ?? "") && validSecret(given) && ALERT_TOKEN.test(alertToken ?? "") && ENVIRONMENTS.includes(environment)
-      && (starter == null || STARTER.test(starter)) && typeof allow?.alerts === "boolean" && typeof allow?.live === "boolean" && favourites;
+      && DEVICE.test(device ?? "") && (takeover == null || typeof takeover === "boolean") && (starter == null || STARTER.test(starter)) && typeof allow?.alerts === "boolean" && typeof allow?.live === "boolean" && favourites;
     if (!valid) return response.status(400).send("bad link");
 
     let existing = (await links().child(link).get()).val();
@@ -364,6 +365,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
     }
     const current = alive(existing, at) ? existing : null;
     if (current && !same(sha(given), current.secretHash)) return response.status(404).send("not found");
+    if (current?.device && !same(device, current.device) && takeover !== true) return response.status(409).json({ error: "other_device" });
 
     const check = emulated ? { owner: null, expires: null } : proStatus ? await proStatus(transaction) : { owner: await proOwner(transaction), expires: null };
     const owner = check.owner;
@@ -383,9 +385,14 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
         return undefined;
       }
       if (base && !same(sha(given), base.secretHash)) return undefined;
+      if (base?.device && !same(device, base.device) && takeover !== true) {
+        outcome = "other";
+        return undefined;
+      }
       outcome = base ? "replaced" : "created";
       const next = {
         secretHash: base ? base.secretHash : sha(given),
+        device,
         alertToken,
         environment,
         owner,
@@ -404,6 +411,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
     });
     if (outcome === "denied") return response.status(404).send("not found");
     if (outcome === "busy") return response.status(503).send("try again");
+    if (outcome === "other") return response.status(409).json({ error: "other_device" });
     await unindex(dropped);
     log.info?.(`aiLink put ${outcome} ${environment} stops=${stops({ favourites }).length}`);
     return response.status(204).end();
@@ -498,6 +506,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
         clients: Object.entries(clients).map(([id, client]) => ({ grant: id, name: client.name, createdAt: client.createdAt, lastUsedAt: client.lastUsedAt ?? null })),
         rules: Object.entries(rules).sort(([, a], [, b]) => a.createdAt - b.createdAt).map(([id, rule]) => ({ id, stopCode: rule.stopCode, service: rule.service, days: rule.days, from: rule.from, to: rule.to, walk: rule.walk ?? null })),
         pairing: (pairing?.expires ?? 0) > at,
+        ...(DEVICE.test(body.device ?? "") ? { owner: Boolean(found.record.device) && same(body.device, found.record.device) } : {}),
       });
     }
     if (action === "remove") {
