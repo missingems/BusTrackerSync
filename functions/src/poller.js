@@ -1,5 +1,5 @@
-const { next, nextStop, arrivalAlert } = require("./state");
-const { payloadFor, arrivalPayload, arrivalHeaders, isGone } = require("./apns");
+const { next, nextStop, arrivalAlert, stopArrivalAlert } = require("./state");
+const { payloadFor, arrivalPayload, arrivalHeaders, stopArrivalPayload, stopArrivalHeaders, isGone } = require("./apns");
 
 const LTA_URL = "https://datamall2.mytransport.sg/ltaodataservice/v3/BusArrival";
 const LTA_CONCURRENCY = 24;
@@ -53,6 +53,10 @@ const sameAlerts = (registration) => (current) =>
   && (current.alerts?.follow ?? null) === (registration.alerts?.follow ?? null)
   && JSON.stringify(current.alerts?.pending ?? []) === JSON.stringify(registration.alerts?.pending ?? []);
 
+const sameStopAlerts = (registration) => (current) =>
+  (current.stopAlerts?.count ?? null) === (registration.stopAlerts?.count ?? null)
+  && JSON.stringify(current.stopAlerts?.seen ?? {}) === JSON.stringify(registration.stopAlerts?.seen ?? {});
+
 function within(promise, ms) {
   let timer;
   const expired = new Promise((_, reject) => {
@@ -97,6 +101,45 @@ async function sendArrivalAlert({ ref, id, registration, service, fire, at, apns
   } catch (error) {
     stats.alertFailures += 1;
     log.warn?.(`Arrival alert for ${id} failed: ${error.message}`);
+  }
+}
+
+async function commitStopArrivalAlert({ ref, id, registration, services, at, stats, log }) {
+  try {
+    const { stopAlerts, fire, changed } = stopArrivalAlert(registration, services, at);
+    if (!changed && !fire) return null;
+    const saved = await patch(ref, id, registration.token, { stopAlerts }, sameStopAlerts(registration));
+    if (!saved?.committed || !saved.snapshot?.exists()) return null;
+    return fire;
+  } catch (error) {
+    stats.alertFailures += 1;
+    log.warn?.(`Stop arrival alert for ${id} failed: ${error.message}`);
+    return null;
+  }
+}
+
+async function sendStopArrivalAlert({ ref, id, registration, fire, at, apns, stats, log, timeout }) {
+  try {
+    const response = await within(apns.send({
+      token: registration.alertToken,
+      environment: registration.environment,
+      pushType: "alert",
+      priority: 10,
+      headers: stopArrivalHeaders({ id, fire, now: at }),
+      payload: stopArrivalPayload({ registration, id, fire, now: at }),
+      timeout,
+      id,
+    }), timeout);
+    log.info?.(`APNs ${response.status} ${response.reason ?? ""} stop-arrival ${id} stop@${registration.stopCode} n=${fire.n} buses=${fire.buses.map((b) => b.service).join(",")}`);
+    if (response.status === 200) {
+      stats.alerts += 1;
+      return;
+    }
+    stats.alertFailures += 1;
+    if (isGone(response)) await patch(ref, id, registration.token, { alertToken: null });
+  } catch (error) {
+    stats.alertFailures += 1;
+    log.warn?.(`Stop arrival alert for ${id} failed: ${error.message}`);
   }
 }
 
@@ -145,8 +188,13 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
       const service = stop ? null : services.find((candidate) => candidate.ServiceNo === registration.service);
       const result = stop ? nextStop(registration, services, at) : next(registration, service, at);
       const fire = !stop && result.action !== "end" ? await commitArrivalAlert({ ref, id, registration, service, at, stats, log }) : null;
-      if (fire && result.action === "none" && at - (registration.lastPushAt ?? 0) >= PROBE_AFTER) result.action = "update";
-      const sendAlert = () => fire && Promise.resolve().then(() => sendArrivalAlert({ ref, id, registration, service, fire, at, apns, stats, log, timeout: alertTimeout }));
+      const stopFire = stop && result.action !== "end" ? await commitStopArrivalAlert({ ref, id, registration, services, at, stats, log }) : null;
+      if ((fire || stopFire) && result.action === "none" && at - (registration.lastPushAt ?? 0) >= PROBE_AFTER) result.action = "update";
+      const sendAlert = () => {
+        if (fire) return Promise.resolve().then(() => sendArrivalAlert({ ref, id, registration, service, fire, at, apns, stats, log, timeout: alertTimeout }));
+        if (stopFire) return Promise.resolve().then(() => sendStopArrivalAlert({ ref, id, registration, fire: stopFire, at, apns, stats, log, timeout: alertTimeout }));
+        return null;
+      };
       let alert = null;
       let gone = false;
       try {

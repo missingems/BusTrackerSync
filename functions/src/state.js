@@ -1,3 +1,6 @@
+const { coordinate } = require("./geo");
+const { stopsAway } = require("./stopsAway");
+
 const REFERENCE_EPOCH = 978307200;
 
 const ARRIVED_WINDOW = 60_000;
@@ -17,6 +20,12 @@ const BUSES_SERVED = 2;
 const BLANK_TOLERANCE = 90_000;
 const STOP_SHIFT = 30_000;
 const ALERT_LIMIT = 3;
+const STOP_ALERT_LIMIT = 10;
+const STOP_ALERT_BUSES = 5;
+const STOP_ALERT_HOLD = 120_000;
+const STOP_ALERT_ROLLOVER = 90_000;
+const STOP_ALERT_SHIFT = 30_000;
+const SERVICE_NO = /^[0-9A-Za-z]{1,5}$/;
 const ARRIVING = 60_000;
 const MAX_LEAD = 20;
 const MAX_LEADS = 3;
@@ -237,7 +246,10 @@ function arrivalAlert(registration, service, now) {
       const lead = Math.min(...due);
       pending = pending.filter((value) => !due.includes(value));
       const next = list.filter(({ time }) => time > follow + DEPARTED_AFTER).slice(0, 2).map(({ time }) => time);
-      fire = { bus: followed.bus, time: follow, n: count, stage: lead === 0 ? "arr" : "soon", lead, next };
+      const away = registration.routeStops
+        ? stopsAway(coordinate(followed.bus?.Latitude, followed.bus?.Longitude), registration.routeStops, { etaSeconds: Math.max(0, (follow - now) / 1000) })
+        : null;
+      fire = { bus: followed.bus, time: follow, n: count, stage: lead === 0 ? "arr" : "soon", lead, next, ...(away != null ? { stopsAway: away } : {}) };
     }
   }
 
@@ -283,7 +295,10 @@ function nextStop(registration, services, now) {
   }
 
   const first = list[0];
-  const poll = first ? nextPollAt(first.time, now) : now + FAR_POLL;
+  const watchSpan = registration.alertToken && Number.isInteger(registration.alertWindow)
+    ? Math.max(FAR, leadWindow(registration.alertWindow) + 120_000)
+    : FAR;
+  const poll = first ? (first.time - now > watchSpan ? now + FAR_POLL : now) : now + FAR_POLL;
   const changed = !last
     || last.length !== list.length
     || list.some((entry, i) => entry.service !== last[i].service
@@ -309,4 +324,85 @@ function nextStop(registration, services, now) {
   };
 }
 
-module.exports = { arrivals, BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
+function stopArrivalAlert(registration, services, now) {
+  const kept = registration.stopAlerts ?? null;
+  if (!registration.alertToken || !Number.isInteger(registration.alertWindow) || registration.alertWindow < 1) {
+    return { stopAlerts: kept, fire: null, changed: false };
+  }
+
+  const cutoff = leadWindow(registration.alertWindow);
+  const incoming = [];
+  for (const service of services ?? []) {
+    const serviceNo = service?.ServiceNo;
+    if (typeof serviceNo !== "string" || !SERVICE_NO.test(serviceNo)) continue;
+    const list = arrivals(service).filter(({ time }) => time >= now - DEPARTED_AFTER);
+    const first = list[0];
+    if (!first || first.time - now >= cutoff) continue;
+    incoming.push({
+      service: serviceNo,
+      operator: service.Operator || null,
+      bus: first.bus,
+      time: first.time,
+    });
+  }
+  incoming.sort((a, b) => a.time - b.time || a.service.localeCompare(b.service));
+  const picked = incoming.slice(0, STOP_ALERT_BUSES);
+  const pickedByService = Object.fromEntries(picked.map((item) => [item.service, item]));
+
+  const count = kept?.count ?? 0;
+  const prevSeen = kept?.seen && typeof kept.seen === "object" ? kept.seen : {};
+  const liveSeen = {};
+  for (const [serviceNo, entry] of Object.entries(prevSeen)) {
+    if (!entry || !Number.isFinite(entry.eta)) continue;
+    if (entry.eta < now - DEPARTED_AFTER) continue;
+    if (!pickedByService[serviceNo] && now - (entry.at ?? 0) > STOP_ALERT_HOLD) continue;
+    liveSeen[serviceNo] = entry;
+  }
+
+  const isNew = (item) => {
+    const prev = liveSeen[item.service];
+    if (!prev) return true;
+    return item.time > prev.eta + STOP_ALERT_ROLLOVER && prev.eta <= now + ROLLOVER_GAP;
+  };
+  const hasNew = picked.some(isNew);
+
+  const nextSeen = { ...liveSeen };
+  for (const item of picked) {
+    nextSeen[item.service] = { eta: item.time, at: now };
+  }
+
+  let nextCount = count;
+  let fire = null;
+  if (picked.length > 0 && hasNew && count < STOP_ALERT_LIMIT) {
+    nextCount = count + 1;
+    const routes = registration.routeStopsByService ?? {};
+    const buses = picked.map((item) => {
+      const away = routes[item.service]
+        ? stopsAway(coordinate(item.bus?.Latitude, item.bus?.Longitude), routes[item.service], { etaSeconds: Math.max(0, (item.time - now) / 1000) })
+        : null;
+      return {
+        service: item.service,
+        operator: item.operator,
+        bus: item.bus,
+        time: item.time,
+        ...(away != null ? { stopsAway: away } : {}),
+      };
+    });
+    fire = { n: nextCount, window: registration.alertWindow, buses };
+  }
+
+  const prevKeys = Object.keys(prevSeen).sort();
+  const nextKeys = Object.keys(nextSeen).sort();
+  const keysChanged = prevKeys.length !== nextKeys.length || prevKeys.some((key, index) => key !== nextKeys[index]);
+  const shifted = !keysChanged && nextKeys.some((key) => {
+    const prev = prevSeen[key];
+    const next = nextSeen[key];
+    return Math.abs((prev?.eta ?? 0) - next.eta) >= STOP_ALERT_SHIFT
+      || (pickedByService[key] && now - (prev?.at ?? 0) >= 60_000);
+  });
+  const changed = fire != null || kept == null || kept.count !== nextCount || keysChanged || shifted;
+  const stopAlerts = Object.keys(nextSeen).length ? { count: nextCount, seen: nextSeen } : { count: nextCount };
+  return { stopAlerts, fire, changed };
+}
+
+module.exports = { arrivals, BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, stopArrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, STOP_ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };

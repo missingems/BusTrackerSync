@@ -140,6 +140,7 @@ function arrivalPayload({ registration, id, fire, operator, now }) {
     destination: /^\d{5}$/.test(bus.DestinationCode ?? "") ? bus.DestinationCode : null,
     n: fire.n,
     stage: fire.stage === "soon" ? "soon" : "arr",
+    ...(Number.isInteger(fire.stopsAway) && fire.stopsAway > 0 ? { stopsAway: fire.stopsAway } : {}),
   };
   const soon = fire.stage === "soon";
   const minutes = String(Math.max(1, Math.floor((fire.time - (now ?? fire.time)) / 60_000)));
@@ -148,9 +149,21 @@ function arrivalPayload({ registration, id, fire, operator, now }) {
   const after = registration.alertNext === true && Array.isArray(fire.next)
     ? [...new Set(fire.next.filter(Number.isFinite).map((time) => Math.max(1, Math.floor((time - at) / 60_000))))].filter((value) => value > Number(minutes) || !soon).slice(0, 2)
     : [];
-  const body = after.length
-    ? { "loc-key": `${stopName ? "ArrivalAlertBodyNext" : "ArrivalAlertBodyCodeNext"}${after.length}`, "loc-args": [stopName ?? stopCode, ...after.map(String)] }
-    : { "loc-key": stopName ? "ArrivalAlertBody" : "ArrivalAlertBodyCode", "loc-args": [stopName ?? stopCode] };
+  const away = registration.alertStops === true && Number.isInteger(fire.stopsAway) && fire.stopsAway > 0 ? fire.stopsAway : null;
+  let body;
+  if (away === 1) {
+    body = after.length
+      ? { "loc-key": `${stopName ? "ArrivalAlertBodyStop1Next" : "ArrivalAlertBodyCodeStop1Next"}${after.length}`, "loc-args": [stopName ?? stopCode, ...after.map(String)] }
+      : { "loc-key": stopName ? "ArrivalAlertBodyStop1" : "ArrivalAlertBodyCodeStop1", "loc-args": [stopName ?? stopCode] };
+  } else if (away != null) {
+    body = after.length
+      ? { "loc-key": `${stopName ? "ArrivalAlertBodyStopsNext" : "ArrivalAlertBodyCodeStopsNext"}${after.length}`, "loc-args": [String(away), stopName ?? stopCode, ...after.map(String)] }
+      : { "loc-key": stopName ? "ArrivalAlertBodyStops" : "ArrivalAlertBodyCodeStops", "loc-args": [String(away), stopName ?? stopCode] };
+  } else {
+    body = after.length
+      ? { "loc-key": `${stopName ? "ArrivalAlertBodyNext" : "ArrivalAlertBodyCodeNext"}${after.length}`, "loc-args": [stopName ?? stopCode, ...after.map(String)] }
+      : { "loc-key": stopName ? "ArrivalAlertBody" : "ArrivalAlertBodyCode", "loc-args": [stopName ?? stopCode] };
+  }
   const walk = soon && Number.isInteger(registration.alertWalk) && registration.alertLeave === arrival.lead ? String(registration.alertWalk) : null;
   if (walk) {
     arrival.leave = true;
@@ -185,6 +198,85 @@ function arrivalHeaders({ id, fire, now }) {
   };
 }
 
+function joinBusNames(services) {
+  if (services.length === 0) return "";
+  if (services.length === 1) return `Bus ${services[0]}`;
+  if (services.length === 2) return `Bus ${services[0]} and Bus ${services[1]}`;
+  return `Bus ${services.slice(0, -1).join(", ")} and Bus ${services[services.length - 1]}`;
+}
+
+function stopArrivalPayload({ registration, id, fire, now }) {
+  const { stopCode } = registration;
+  const stopName = registration.stopName || null;
+  const at = now ?? Date.now();
+  const buses = (fire.buses ?? []).map((item) => {
+    const bus = item.bus ?? {};
+    const position = coordinate(bus.Latitude, bus.Longitude);
+    const visit = Number.parseInt(bus.VisitNumber, 10);
+    return {
+      service: item.service,
+      eta: Math.round(item.time / 1000),
+      ...(position ?? {}),
+      operator: item.operator || null,
+      load: bus.Load || null,
+      type: bus.Type || null,
+      visit: Number.isFinite(visit) ? visit : null,
+      destination: /^\d{5}$/.test(bus.DestinationCode ?? "") ? bus.DestinationCode : null,
+      ...(Number.isInteger(item.stopsAway) && item.stopsAway > 0 ? { stopsAway: item.stopsAway } : {}),
+    };
+  });
+
+  const title = stopName ?? `Stop ${stopCode}`;
+  let body;
+  if (buses.length === 1) {
+    const single = fire.buses[0];
+    const mins = Math.floor((single.time - at) / 60_000);
+    const when = mins <= 0 ? "now" : `in ${mins} min`;
+    const away = Number.isInteger(single.stopsAway) && single.stopsAway > 0
+      ? ` (${single.stopsAway === 1 ? "1 stop away" : `${single.stopsAway} stops away`})`
+      : "";
+    body = `Bus ${single.service} is arriving ${when}${away}`;
+  } else {
+    const headline = `${joinBusNames(buses.map((bus) => bus.service))} are arriving in ${fire.window} min`;
+    const details = fire.buses.map((item) => {
+      const mins = Math.floor((item.time - at) / 60_000);
+      const when = mins <= 0 ? "Arr" : `${mins} min`;
+      const away = Number.isInteger(item.stopsAway) && item.stopsAway > 0
+        ? ` (${item.stopsAway === 1 ? "1 stop" : `${item.stopsAway} stops`})`
+        : "";
+      return `${item.service}: ${when}${away}`;
+    }).join(" · ");
+    body = `${headline}\n${details}`;
+  }
+
+  return {
+    aps: {
+      alert: { title, body },
+      sound: "default",
+      category: "STOP_ARRIVING",
+      "thread-id": `stop-arrival-${id}`,
+      "interruption-level": "time-sensitive",
+    },
+    arrival: {
+      kind: "stop",
+      id,
+      stopCode,
+      ...(stopName ? { stopName } : {}),
+      window: fire.window,
+      n: fire.n,
+      buses,
+    },
+  };
+}
+
+function stopArrivalHeaders({ id, now }) {
+  const digest = crypto.createHash("sha256").update(id).digest("hex").slice(0, 16);
+  return {
+    "apns-expiration": String(Math.floor(now / 1000) + ALERT_LIFETIME),
+    "apns-collapse-id": `stop-arr-${digest}`,
+  };
+}
+
 function isGone({ status, reason }) {
   return status === 410 || (status === 400 && ["BadDeviceToken", "DeviceTokenNotForTopic", "Unregistered"].includes(reason));
 }
@@ -193,4 +285,4 @@ function isDeadToken({ status, reason }) {
   return status === 410 || (status === 400 && ["BadDeviceToken", "Unregistered"].includes(reason));
 }
 
-module.exports = { APNs, RecordingAPNs, payloadFor, arrivalPayload, arrivalHeaders, isGone, isDeadToken };
+module.exports = { APNs, RecordingAPNs, payloadFor, arrivalPayload, arrivalHeaders, stopArrivalPayload, stopArrivalHeaders, isGone, isDeadToken };

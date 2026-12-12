@@ -15,7 +15,7 @@ const { fetchForecast, refreshForecasts, makeForecastHandler } = require("./crow
 const { makeStartHandler } = require("./watchStart");
 const { makeAILinkHandler, makeRevoke, sweep } = require("./aiLink");
 const { pollAIRules } = require("./aiRules");
-const { alertFields } = require("./alertFields");
+const { alertFields, stopAlertFields } = require("./alertFields");
 
 initializeApp();
 
@@ -101,12 +101,16 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
   const existing = (await ref.get()).val();
   const now = Date.now();
   const createdAt = existing?.createdAt ?? now;
+  const stopFields = stop ? stopAlertFields(request.body) : null;
+  const resetStopAlerts = stop && existing && (existing.alertWindow ?? null) !== (stopFields.alertWindow ?? null);
   await ref.update(stop ? {
     kind: "stop",
     token,
     stopCode,
     environment,
     expires: Math.round(expires * 1000),
+    ...stopFields,
+    ...(resetStopAlerts ? { stopAlerts: null } : {}),
     createdAt,
     updatedAt: now,
     replaced: null,
