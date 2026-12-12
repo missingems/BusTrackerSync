@@ -49,7 +49,7 @@ async function proCheck(signedTransaction, now = Date.now()) {
     }
     if (entitled(transaction, now)) {
       const id = owner(transaction);
-      return id ? { owner: id, reason: null } : { owner: null, reason: "no original transaction id" };
+      return id ? { owner: id, reason: null, expires: transaction.expiresDate ?? null } : { owner: null, reason: "no original transaction id" };
     }
     return { owner: null, reason: refusal(transaction, now) };
   }

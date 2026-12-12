@@ -219,7 +219,8 @@ These figures use list prices at the time of writing (CPU $0.000024/vCPU-s, memo
 `aiLink` (HTTPS, `asia-southeast1`, `maxInstances` 10) lets a user's AI assistant read the bus stops they chose to share and send them a "time to leave" alert. The app talks to it directly. The `nextstop-ai` Worker talks to it with a signed request. The assistant never sees a token, a link id or a push payload text.
 
 **What it stores.** Everything is server-only (the rules deny client access).
-- `/aiLinks/{link}` holds the secret's SHA-256, the alert token, environment, Pro owner, starter id, `allow`, the shared favourites, leave rules, connected clients, counters, a pairing window (hashed code and expiry) and `updatedAt`. A link expires 45 days after its last `PUT`.
+- `/aiLinks/{link}` holds the secret's SHA-256, the alert token, environment, Pro owner, `proUntil`, starter id, `allow`, the shared favourites, leave rules, connected clients, counters, a pairing window (hashed code and expiry) and `updatedAt`. A link expires 45 days after its last `PUT`.
+- `/aiRules/{id}` is the flat index of leave rules, described under Leave rules.
 - `/aiPairing/{request}` holds a pending authorisation request for 10 minutes (client name, host, state, wrong tries, `createdAt`). Entries named `code:<sha256>` map a live pairing code to its link, with `createdAt`.
 - Logs carry counts and reasons only. Never tokens, link ids, secrets, codes or favourites.
 
@@ -244,15 +245,24 @@ These figures use list prices at the time of writing (CPU $0.000024/vCPU-s, memo
 - Reads: 60 an hour. Every LTA read made for a tool charges this budget, including the ones inside `send_leave_alert` and `start_live_activity`.
 - Leave alerts: 1 per 5 minutes and 8 a day. These are checked before LTA is read. A `no_bus` answer uses none of them.
 - Live Activity starts: 6 a day, plus the 15 s gap the watch start already has. A `no_bus` answer doesn't use a start, but it counts against 12 no-bus tries an hour. Over that, every start answers `rate_limited`.
-- Leave rule edits: 20 a day. At most 3 rules.
+- Leave rule edits: 20 a day. At most 5 rules.
 - Days roll over at midnight in Singapore.
 - LTA is read at most once per stop per 20 s per instance.
 
-**Leave alerts.** The push is an `alert` to the link's alert token with loc-keys only (`AILeaveTitle`, `AILeaveBody`, `AILeaveBodyNext`, `AILeaveBodyWalk`, `AILeaveVia`), category `BUS_ARRIVING`, interruption level `active`, thread and collapse id `ai-<sha256(link) first 16>` and a 5 minute expiry. The `arrival` object carries `service`, `stopCode`, `eta` (Unix seconds) and `ai: true`. A dead alert token clears `alertToken` and the tool answers `alerts_off`. Leave rules are stored and listed, but nothing fires them yet. Firing them is a later poller stage (`leavePush`, `charge` and `shared` in `src/aiLink.js` are meant for it).
+**Leave alerts.** The push is an `alert` to the link's alert token with loc-keys only (`AILeaveTitle`, `AILeaveBody`, `AILeaveBodyNext`, `AILeaveBodyWalk`, `AILeaveVia`), category `BUS_ARRIVING`, interruption level `active`, thread and collapse id `ai-<sha256(link) first 16>` and a 5 minute expiry. The `arrival` object carries `service`, `stopCode`, `eta` (Unix seconds) and `ai: true`. A dead alert token clears `alertToken` and the tool answers `alerts_off`. 
+**Leave rules.** `tool.set_leave_reminder` stores a rule on the link (`rules/{id}`, with the grant that made it) and in the flat index `/aiRules/{id}` (`link, grant, stop, service, days, from, to, walk, createdAt, lastFired, pend`). A link holds at most 5. The walk time comes from the tool argument or the hand-set walk of that stop in the shared favourites. With neither, the tool answers `{error: "walk_needed"}`. Nothing is ever estimated.
+- **`pollAILeaveRules`** (scheduled every minute, `maxInstances` 1, 55 s) does nothing unless `AI_REMINDERS` is `on`. It never reads `/aiLinks` as a whole. It queries `/aiRules` by `pend` for windows that can be open now, reads at most 500 rules and at most 40 stops per tick, and logs when it hit a cap. `pend` is the rule's `from` while it waits to fire. A rule that fired today, or that the tick finds idle (wrong weekday, window over), is parked with `pend` set to `~<day>`, so it drops out of the query and can't crowd out a rule that is due. The first query of each tick (also capped at 500) un-parks rules parked on an earlier day. The stops it skips rotate by the minute. One LTA read serves every rule on a stop.
+- A rule is live on the days listed, from `from` (inclusive) up to `to` (exclusive), in Singapore time (UTC+8). A window never crosses midnight.
+- It fires when a polled LTA bus for that service at that stop is between `walk` and `walk + 2` whole minutes away. If the first bus is already too close, the next bus that fits is used. With no LTA data, or no bus that fits, nothing is sent and the next tick tries again while the window is open.
+- It fires once per rule per Singapore day. A transaction on `lastFired` claims the day before the push, so two overlapping ticks send one push. The APNs client and the payload are built before the claim. Just before sending, the tick checks the clock again and re-checks the link, grant and bus. If the bus no longer fits, or the link no longer allows the push, the day is given back and the next tick tries again. An APNs 429 or 5xx also gives the day back. Status 0 (timeout, socket error), a 400 or a 403 keeps the claim, so a push that may have been delivered is not sent twice and a persistent error does not retry every minute. These are counted in the tick's stats, with no identifiers. A dead token clears `alertToken`.
+- Before sending it checks the link (exists, not revoking, not expired), `allow.alerts`, the grant, that the stop and service are still shared, the alert token and Pro. A missing link or grant, or an unshared stop or service, deletes the rule from both places. The other failures skip the push and keep the rule.
+- Pro: the link stores `proUntil`, the expiry date of the Pro transaction the app sent with its last `PUT`. The live-activity poller does not re-check Pro, and the server can't verify a transaction it does not have, so a rule stops firing 7 days after `proUntil` has passed (a grace for renewals made while the app is closed) until the app `PUT`s again. `proUntil` null counts as valid.
+- The push is the same as a leave alert, with `AILeaveBodyWalk`. Rule pushes don't count against the 8 a day of `send_leave_alert`. They are bounded by 5 rules per link, once a day each. A dead alert token clears `alertToken`.
+- Rules are deleted from both places when a client is removed (`remove`, `grant.removed`), the link is deleted (`DELETE`, losing Pro, a tombstone, the 45 day sweep), or a `PUT` no longer shares the stop or service. The link copy is committed by a transaction on the link, then the index entries are removed in one multi-path update. A stray index entry never fires, because the tick checks the link first and removes it.
 
 **Sweep.** `sweepAILinks` (scheduled every 60 minutes, `maxInstances` 1, 120 s) uses indexed queries and handles at most 500 of each kind per run.
 - It deletes `/aiPairing` entries (requests and `code:` entries) older than 15 minutes.
-- It revokes the grants of links not refreshed for 45 days, then deletes them. If the revoke fails it leaves a tombstone.
+- It revokes the grants of links not refreshed for 45 days, then deletes them and their leave rules. If the revoke fails it leaves a tombstone.
 - It retries tombstones.
 
 **Settings Jun sets himself.** Nothing here is in the repo.
@@ -263,12 +273,12 @@ firebase functions:secrets:set AI_LINK_SECRET --project sgbustime-15b1c
 ```
 
 2. The param `AI_WORKER_URL`: the Worker's base URL, with no trailing path. It has an empty default, so Firebase does not ask for it at deploy time. Add `AI_WORKER_URL=<url>` to `functions/.env.sgbustime-15b1c` before deploying. That file is tracked, so keep the line as a local change and don't commit it. Leave it empty and revokes fail, so deletes leave tombstones.
-3. The param `AI_REMINDERS`: leave it unset (`off`) until leave rules can fire. Set `AI_REMINDERS=on` in the same file to turn the reminder tools on.
+3. The param `AI_REMINDERS`: leave it unset (`off`) to keep the reminder tools and `pollAILeaveRules` off. Set `AI_REMINDERS=on` in the same file to turn both on.
 
 **Deploy (needs Jun's go-ahead).** Only these functions:
 
 ```sh
-firebase deploy --only functions:live-activity:aiLink,functions:live-activity:sweepAILinks --project sgbustime-15b1c
+firebase deploy --only functions:live-activity:aiLink,functions:live-activity:sweepAILinks,functions:live-activity:pollAILeaveRules --project sgbustime-15b1c
 ```
 
-Deploying the database rules is a separate step that also needs Jun's OK. `database.rules.json` adds `false` rules and `.indexOn` for `/aiLinks` (`updatedAt`, `revoking`) and `/aiPairing` (`createdAt`). The sweep's queries need those indexes live.
+Deploying the database rules is a separate step that also needs Jun's OK. `database.rules.json` adds `false` rules and `.indexOn` for `/aiLinks` (`updatedAt`, `revoking`), `/aiPairing` (`createdAt`) and `/aiRules` (`pend`). The sweep and the rule poller need those indexes live.

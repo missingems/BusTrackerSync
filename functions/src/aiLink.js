@@ -33,7 +33,7 @@ const MAX_STOPS = 60;
 const MAX_SERVICES = 40;
 const MAX_TEXT = 80;
 const MAX_CLIENT = 24;
-const MAX_RULES = 3;
+const MAX_RULES = 5;
 const MAX_RULE_WINDOW = 60;
 const BOARD_CACHE = 20_000;
 const BOARD_ENTRIES = 200;
@@ -198,6 +198,10 @@ function leavePush({ link, service, stopCode, stopName, minutes, next = [], walk
   };
 }
 
+function dropIndex(ruleIndex, ids) {
+  return ids.length && ruleIndex ? ruleIndex().update(Object.fromEntries(ids.map((id) => [id, null]))) : null;
+}
+
 function makeRevoke({ url, secret, fetcher = fetch, now = () => Date.now() }) {
   return async (body) => {
     const base = String(url() ?? "").replace(/\/+$/, "");
@@ -216,7 +220,7 @@ function makeRevoke({ url, secret, fetcher = fetch, now = () => Date.now() }) {
   };
 }
 
-async function sweep({ links, pairings, revoke, now = () => Date.now(), log = console, cap = SWEEP_CAP }) {
+async function sweep({ links, pairings, ruleIndex, revoke, now = () => Date.now(), log = console, cap = SWEEP_CAP }) {
   const at = now();
   const result = { pairings: 0, expired: 0, revoked: 0, pending: 0 };
   const stale = (await pairings().orderByChild("createdAt").endAt(at - SWEEP_PAIRING).limitToFirst(cap).get()).val() ?? {};
@@ -233,18 +237,21 @@ async function sweep({ links, pairings, revoke, now = () => Date.now(), log = co
       log.warn?.(`aiLink sweep revoke failed: ${error.message}`);
       return false;
     }
-    await links().child(link).transaction((current) => (current === null || still(current) ? null : undefined));
-    return true;
+    const removed = await links().child(link).transaction((current) => (current === null || still(current) ? null : undefined));
+    return removed.committed;
   };
   const expired = (await links().orderByChild("updatedAt").endAt(at - LINK_LIFETIME).limitToFirst(cap).get()).val() ?? {};
   for (const [link, record] of Object.entries(expired)) {
     if (record?.revoking) continue;
     const old = (current) => !((current.updatedAt ?? 0) > at - LINK_LIFETIME) && !current.revoking;
+    const ids = Object.keys(record?.rules ?? {});
     if (await finish(link, old)) {
       result.expired += 1;
+      await dropIndex(ruleIndex, ids);
       continue;
     }
-    await links().child(link).transaction((current) => (current !== null && old(current) ? { revoking: true, updatedAt: at } : undefined));
+    const tombstone = await links().child(link).transaction((current) => (current === null ? null : old(current) ? { revoking: true, updatedAt: at } : undefined));
+    if (tombstone.committed) await dropIndex(ruleIndex, ids);
   }
   const pending = (await links().orderByChild("revoking").equalTo(true).limitToFirst(cap).get()).val() ?? {};
   for (const link of Object.keys(pending)) {
@@ -264,7 +271,8 @@ function describeDays(days) {
 
 const minutesOf = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
 
-function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, makeAPNs, revoke, secret, reminders = () => false, emulated = false, now = () => Date.now(), log = console, ids = () => crypto.randomBytes(5).toString("hex") }) {
+function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, makeAPNs, revoke, secret, ruleIndex, proStatus, reminders = () => false, emulated = false, now = () => Date.now(), log = console, ids = () => crypto.randomBytes(8).toString("hex") }) {
+  const unindex = (list) => dropIndex(ruleIndex, list);
   const boards = new Map();
 
   function board(stopCode) {
@@ -314,15 +322,18 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
   }
 
   async function discard(link) {
+    const record = (await links().child(link).get()).val();
+    const dropped = Object.keys(record?.rules ?? {});
     try {
       await revoke({ link });
     } catch (error) {
       log.warn?.(`aiLink revoke failed: ${error.message}`);
       await links().child(link).set({ revoking: true, updatedAt: now() });
+      await unindex(dropped);
       return false;
     }
-    const record = (await links().child(link).get()).val();
     await links().child(link).remove();
+    await unindex(dropped);
     if (record?.pairing?.codeHash) await pairings().child(`${CODE_KEY}${record.pairing.codeHash}`).remove();
     return true;
   }
@@ -354,15 +365,18 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
     const current = alive(existing, at) ? existing : null;
     if (current && !same(sha(given), current.secretHash)) return response.status(404).send("not found");
 
-    const owner = emulated ? null : await proOwner(transaction);
+    const check = emulated ? { owner: null, expires: null } : proStatus ? await proStatus(transaction) : { owner: await proOwner(transaction), expires: null };
+    const owner = check.owner;
     if (!emulated && !owner) {
       if (current) await discard(link);
       return response.status(403).send("not pro");
     }
 
     let outcome = "denied";
+    let dropped = [];
     await links().child(link).transaction((record) => {
       outcome = "denied";
+      dropped = [];
       const base = alive(record, at) ? record : null;
       if (record?.revoking) {
         outcome = "busy";
@@ -375,6 +389,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
         alertToken,
         environment,
         owner,
+        proUntil: check.expires ?? null,
         starter: starter ?? null,
         allow: { alerts: allow.alerts, live: allow.live },
         favourites,
@@ -384,10 +399,12 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
         updatedAt: at,
       };
       const rules = Object.fromEntries(Object.entries(base?.rules ?? {}).filter(([, rule]) => shared(next, rule.stopCode, rule.service)));
+      dropped = Object.keys(record?.rules ?? {}).filter((id) => !(id in rules));
       return { ...next, rules: Object.keys(rules).length ? rules : null };
     });
     if (outcome === "denied") return response.status(404).send("not found");
     if (outcome === "busy") return response.status(503).send("try again");
+    await unindex(dropped);
     log.info?.(`aiLink put ${outcome} ${environment} stops=${stops({ favourites }).length}`);
     return response.status(204).end();
   }
@@ -565,11 +582,16 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
   }
 
   async function dropClient(link, grant, at) {
+    let dropped = [];
     await mutate(link, (current) => {
+      dropped = [];
       if (!alive(current, at)) return { out: null };
       const rest = Object.fromEntries(Object.entries(current.clients ?? {}).filter(([id]) => id !== grant));
-      return { out: true, record: { ...current, clients: Object.keys(rest).length ? rest : null } };
+      const rules = Object.fromEntries(Object.entries(current.rules ?? {}).filter(([, rule]) => rule.grant !== grant));
+      dropped = Object.keys(current.rules ?? {}).filter((id) => !(id in rules));
+      return { out: true, record: { ...current, clients: Object.keys(rest).length ? rest : null, rules: Object.keys(rules).length ? rules : null } };
     });
+    await unindex(dropped);
   }
 
   async function grantRemoved(body, at) {
@@ -737,20 +759,31 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
     const length = minutesOf(to) - minutesOf(from);
     if (length <= 0 || length > MAX_RULE_WINDOW) return { error: "invalid", field: "time" };
     if (walk !== null && !walkValue(walk)) return { error: "invalid", field: "walk_minutes" };
-    return use(body.link, body.grant, at, (current) => {
+    let made = null;
+    const out = await use(body.link, body.grant, at, (current) => {
       const info = shared(current, body.stop_code, body.service);
       if (!info) return { out: { error: "not_shared" } };
       if (!current.allow?.alerts || !current.alertToken) return { out: { error: "alerts_off" } };
+      const minutesWalk = walk ?? info.walk;
+      if (!minutesWalk) return { out: { error: "walk_needed" } };
       const rules = current.rules ?? {};
       if (Object.keys(rules).length >= MAX_RULES) return { out: { error: "too_many" } };
       const counters = charge(current.counters, "rules", at);
       if (!counters) return { out: { error: "rate_limited" } };
       const id = ids();
-      const minutesWalk = walk ?? info.walk;
-      const rule = { stopCode: body.stop_code, service: body.service, days: chosen, from, to, walk: minutesWalk, createdAt: at };
-      const summary = `Bus ${body.service} at ${info.name}, ${describeDays(chosen)} ${from}-${to}${minutesWalk ? `, ${minutesWalk} min walk` : ""}`;
+      const rule = { stopCode: body.stop_code, service: body.service, days: chosen, from, to, walk: minutesWalk, grant: body.grant, createdAt: at };
+      const summary = `Bus ${body.service} at ${info.name}, ${describeDays(chosen)} ${from}-${to}, ${minutesWalk} min walk`;
+      made = { id, rule };
       return { out: { id, summary }, record: { ...current, counters, rules: { ...rules, [id]: rule } } };
     });
+    if (!out.id) return out;
+    try {
+      await ruleIndex().child(made.id).set({ link: body.link, grant: body.grant, stop: made.rule.stopCode, service: made.rule.service, days: made.rule.days, from, to, walk: made.rule.walk, createdAt: at, lastFired: null, pend: from });
+    } catch {
+      await mutate(body.link, (current) => ({ out: true, record: { ...current, rules: Object.fromEntries(Object.entries(current.rules ?? {}).filter(([key]) => key !== made.id)) } }));
+      return { error: "unavailable" };
+    }
+    return out;
   }
 
   const listReminders = (body, at) => readCharge(body.link, body.grant, at, (record) => ({
@@ -759,13 +792,15 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
 
   async function deleteReminder(body, at) {
     if (!RULE_ID.test(body.id ?? "")) return { error: "invalid", field: "id" };
-    return use(body.link, body.grant, at, (current) => {
+    const out = await use(body.link, body.grant, at, (current) => {
       const counters = charge(current.counters, "rules", at);
       if (!counters) return { out: { error: "rate_limited" } };
       const rules = current.rules ?? {};
       const rest = Object.fromEntries(Object.entries(rules).filter(([id]) => id !== body.id));
       return { out: { deleted: body.id in rules }, record: { ...current, counters, rules: Object.keys(rest).length ? rest : null } };
     });
+    if (out.deleted) await unindex([body.id]);
+    return out;
   }
 
   const operations = {
@@ -811,4 +846,4 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
   };
 }
 
-module.exports = { makeAILinkHandler, makeRevoke, sweep, leavePush, charge, refund, shared, favouritesFrom, signature, verified, alive, LINK_LIFETIME };
+module.exports = { makeAILinkHandler, makeRevoke, sweep, dropIndex, leavePush, charge, refund, shared, favouritesFrom, signature, verified, alive, LINK_LIFETIME };

@@ -14,6 +14,7 @@ const { makeSubscriptionHandler, fetchServiceAlerts, tick } = require("./service
 const { fetchForecast, refreshForecasts, makeForecastHandler } = require("./crowdForecast");
 const { makeStartHandler } = require("./watchStart");
 const { makeAILinkHandler, makeRevoke, sweep } = require("./aiLink");
+const { pollAIRules } = require("./aiRules");
 const { alertFields } = require("./alertFields");
 
 initializeApp();
@@ -41,6 +42,7 @@ const crowdForecasts = () => getDatabase().ref("crowdForecast");
 const starters = () => getDatabase().ref("liveActivityStarters");
 const aiLinks = () => getDatabase().ref("aiLinks");
 const aiPairing = () => getDatabase().ref("aiPairing");
+const aiRules = () => getDatabase().ref("aiRules");
 
 async function record(rounds, started, error) {
   try {
@@ -241,6 +243,11 @@ exports.aiLink = onRequest(
     pairings: aiPairing,
     starters,
     proOwner,
+    proStatus: async (transaction) => {
+      const check = await proCheck(transaction);
+      return { owner: check.owner, expires: check.expires ?? null };
+    },
+    ruleIndex: aiRules,
     fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
     makeAPNs: () => makeAPNs(),
     revoke: aiRevoke,
@@ -250,10 +257,25 @@ exports.aiLink = onRequest(
   }),
 );
 
+exports.pollAILeaveRules = onSchedule(
+  { region: REGION, schedule: "every 1 minutes", timeoutSeconds: 55, maxInstances: 1, secrets: [LTA_ACCOUNT_KEY, APNS_KEY] },
+  async () => {
+    const result = await pollAIRules({
+      enabled: () => AI_REMINDERS.value() === "on",
+      links: aiLinks,
+      ruleIndex: aiRules,
+      fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
+      makeAPNs: () => makeAPNs(),
+      emulated,
+    });
+    if (!result.skipped && (result.due || result.fired || result.removed || result.failed)) console.log(JSON.stringify(result));
+  },
+);
+
 exports.sweepAILinks = onSchedule(
   { region: REGION, schedule: "every 60 minutes", timeoutSeconds: 120, maxInstances: 1, secrets: [AI_LINK_SECRET] },
   async () => {
-    const result = await sweep({ links: aiLinks, pairings: aiPairing, revoke: aiRevoke });
+    const result = await sweep({ links: aiLinks, pairings: aiPairing, ruleIndex: aiRules, revoke: aiRevoke });
     if (Object.values(result).some(Boolean)) console.log(JSON.stringify(result));
   },
 );

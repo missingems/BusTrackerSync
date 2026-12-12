@@ -34,7 +34,8 @@ function fakeResponse() {
 }
 
 function setup({ owner = "owner1", aiSecret = AI } = {}) {
-  const data = { links: memoryRef({}), pairings: memoryRef({}), starters: memoryRef({}) };
+  const first = { nullFirst: true };
+  const data = { links: memoryRef({}, first), pairings: memoryRef({}, first), starters: memoryRef({}, first), rules: memoryRef({}, first) };
   const clock = { at: NOW };
   const pushes = [];
   const revokes = [];
@@ -50,6 +51,7 @@ function setup({ owner = "owner1", aiSecret = AI } = {}) {
     links: () => data.links,
     pairings: () => data.pairings,
     starters: () => data.starters,
+    ruleIndex: () => data.rules,
     proOwner: async (transaction) => (transaction === "pro" ? owner : null),
     fetchStop: async (code) => {
       fetches.push(code);
@@ -833,11 +835,13 @@ test("set_leave_reminder rejects bad rules", async () => {
   assert.equal(context.record().rules.rule1.walk, 5);
 });
 
-test("a link holds at most 3 leave rules", async () => {
+test("a link holds at most 5 leave rules", async () => {
   const context = await linked();
   const set = (service) => context.tool("tool.set_leave_reminder", { stop_code: "09037", service, days: ["mon"], from: "07:30", to: "08:00" });
   assert.ok((await set("14")).id);
   assert.ok((await set("14")).id);
+  assert.ok((await set("174")).id);
+  assert.ok((await set("174")).id);
   assert.ok((await set("174")).id);
   assert.deepEqual(await set("174"), { error: "too_many" });
   await context.tool("tool.delete_leave_reminder", { id: "rule1" });
