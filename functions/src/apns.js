@@ -183,6 +183,7 @@ function arrivalPayload({ registration, id, fire, operator, now }) {
       },
       sound: "default",
       category: "BUS_ARRIVING",
+      "mutable-content": 1,
       "thread-id": `arrival-${id}`,
       "interruption-level": "time-sensitive",
     },

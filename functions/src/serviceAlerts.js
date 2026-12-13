@@ -123,7 +123,7 @@ function disruptedPayload(disruption) {
     alert.body = disruption.direction ? `${route} → ${disruption.direction}` : route;
   }
   return {
-    aps: { alert, sound: "default", "thread-id": `service-alert-${disruption.line}` },
+    aps: { alert, sound: "default", "mutable-content": 1, "thread-id": `service-alert-${disruption.line}` },
     line: disruption.line,
     kind: "disrupted",
   };
@@ -134,6 +134,7 @@ function normalPayload(line) {
     aps: {
       alert: { "title-loc-key": "%@ back to normal", "title-loc-args": [line] },
       sound: "default",
+      "mutable-content": 1,
       "thread-id": `service-alert-${line}`,
     },
     line,

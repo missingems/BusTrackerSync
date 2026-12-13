@@ -194,6 +194,7 @@ test("disrupted payload", () => {
         body: "HarbourFront – Dhoby Ghaut → Punggol",
       },
       sound: "default",
+      "mutable-content": 1,
       "thread-id": "service-alert-NEL",
     },
     line: "NEL",
@@ -224,6 +225,7 @@ test("back to normal payload", () => {
     aps: {
       alert: { "title-loc-key": "%@ back to normal", "title-loc-args": ["NEL"] },
       sound: "default",
+      "mutable-content": 1,
       "thread-id": "service-alert-NEL",
     },
     line: "NEL",
@@ -1025,4 +1027,14 @@ test("a send that throws is treated as a retryable failure", async () => {
   });
   assert.deepEqual(result.failures, { "socket closed": 1 });
   assert.deepEqual(h.stateRef.data.NEL.pending, { [idA]: true });
+});
+
+test("service alert pushes are mutable and carry the line code at the top level", () => {
+  const { disruptions } = parseAlerts(alerts(nel()));
+  const down = disruptedPayload(disruptions.NEL);
+  assert.equal(down.aps["mutable-content"], 1);
+  assert.equal(down.line, "NEL");
+  assert.equal(normalPayload("NEL").aps["mutable-content"], 1);
+  assert.equal(normalPayload("NEL").line, "NEL");
+  assert.ok(Buffer.byteLength(JSON.stringify(down)) < 1000);
 });

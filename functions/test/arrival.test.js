@@ -176,6 +176,7 @@ test("the alert payload carries loc keys, category, time-sensitive level and the
       alert: { "title-loc-key": "ArrivalAlertTitle", "title-loc-args": ["15"], "loc-key": "ArrivalAlertBody", "loc-args": ["Orchard Stn"] },
       sound: "default",
       category: "BUS_ARRIVING",
+      "mutable-content": 1,
       "thread-id": "arrival-abc-12345678",
       "interruption-level": "time-sensitive",
     },
@@ -757,4 +758,16 @@ test("a registration without the leave fields gets exactly the old payload", () 
       assert.ok(!old.aps.alert["title-loc-key"].startsWith("ArrivalLeave"));
     }
   }
+});
+
+test("single-bus arrival and leave pushes are mutable and carry service and operator for the plate icon", () => {
+  const arr = arrivalPayload({ registration: registration(), id: "abc-12345678", fire: fire(), operator: "SMRT" });
+  assert.equal(arr.aps["mutable-content"], 1);
+  assert.equal(arr.arrival.service, "15");
+  assert.equal(arr.arrival.operator, "SMRT");
+  const leave = arrivalPayload({ registration: leaving({ alertNext: true }), id: "abc-12345678", fire: leaveFire(), operator: "TTS", now });
+  assert.equal(leave.aps["mutable-content"], 1);
+  assert.equal(leave.arrival.leave, true);
+  assert.equal(leave.arrival.operator, "TTS");
+  assert.ok(Buffer.byteLength(JSON.stringify(leave)) < 1500);
 });

@@ -562,3 +562,13 @@ test("stopName is cleaned of control characters and newlines", () => {
   assert.equal(stopAlertFields({ alertToken: ALERT_TOKEN, alertWindow: 3, stopName: "\n\t\u0000" }).stopName, null);
   assert.equal(stopAlertFields({ alertToken: ALERT_TOKEN, alertWindow: 3, stopName: "Opp Blk 5\u2028Line" }).stopName, "Opp Blk 5 Line");
 });
+
+test("stop alerts stay without mutable-content so they keep the app icon", () => {
+  const payload = stopArrivalPayload({
+    registration: { stopCode: "52051", stopName: "Blk 147" },
+    id: "stop-12345678",
+    fire: { n: 1, window: 3, buses: [{ service: "13", operator: "SBST", bus: makeBus(now + 60_000), time: now + 60_000 }] },
+    now,
+  });
+  assert.equal("mutable-content" in payload.aps, false);
+});
