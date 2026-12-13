@@ -10,6 +10,8 @@ const STALE_RETRY = 10 * 60_000;
 const STOP_CODE = /^\d{5}$/;
 const WORDS = /[a-z0-9]+/g;
 const EARTH = 6_371_000;
+const TRIP_RADIUS = 500;
+const TRIP_NEAREST = 8;
 
 async function fetchBusStops(accountKey, fetcher = fetch) {
   const rows = [];
@@ -40,11 +42,19 @@ function compact(rows) {
 
 const byService = (a, b) => a.localeCompare(b, "en", { numeric: true });
 
-function servicesByStop(sequences) {
-  const found = new Map();
+function routesFrom(sequences) {
+  const routes = new Map();
   for (const [service, directions] of Object.entries(sequences ?? {})) {
-    for (const codes of Array.isArray(directions) ? directions : Object.values(directions ?? {})) {
-      for (const code of Array.isArray(codes) ? codes : Object.values(codes ?? {})) {
+    routes.set(service, (Array.isArray(directions) ? directions : Object.values(directions ?? {})).map((codes) => (Array.isArray(codes) ? codes : Object.values(codes ?? {})).filter((code) => typeof code === "string")));
+  }
+  return routes;
+}
+
+function servicesByStop(routes) {
+  const found = new Map();
+  for (const [service, directions] of routes) {
+    for (const codes of directions) {
+      for (const code of codes) {
         if (!found.has(code)) found.set(code, new Set());
         found.get(code).add(service);
       }
@@ -54,8 +64,10 @@ function servicesByStop(sequences) {
 }
 
 function assemble(rows, sequences) {
-  const calls = servicesByStop(sequences);
+  const routes = routesFrom(sequences);
+  const calls = servicesByStop(routes);
   const map = new Map();
+  map.routes = routes;
   for (const [code, row] of Object.entries(rows)) {
     const [name, road, lat, lon] = row;
     map.set(code, { code, name, road, lat, lon, services: [...(calls.get(code) ?? [])].sort(byService), words: `${name} ${road}`.toLowerCase().match(WORDS) ?? [] });
@@ -132,4 +144,55 @@ function findStops(map, { query = null, near = null, limit = 5 }) {
   return found.slice(0, limit).map(({ stop, away }) => ({ code: stop.code, name: stop.name, road: stop.road, services: stop.services, ...(away === null ? {} : { distance_m: away }) }));
 }
 
-module.exports = { makeCatalogue, findStops, fetchBusStops, compact, assemble, REFRESH };
+function ends(map, end) {
+  if (end.stop_code !== undefined) {
+    const stop = map.get(end.stop_code);
+    return stop ? [{ stop, walk: 0 }] : null;
+  }
+  const point = coordinate(end.lat, end.lon);
+  const near = [];
+  for (const stop of map.values()) {
+    const away = distance(point.lat, point.lng, stop);
+    if (away <= TRIP_RADIUS) near.push({ stop, walk: away });
+  }
+  return near.sort((a, b) => a.walk - b.walk || (a.stop.code < b.stop.code ? -1 : 1)).slice(0, TRIP_NEAREST);
+}
+
+function ride(codes, boards, alights) {
+  let best = null;
+  for (let i = 0; i < codes.length; i += 1) {
+    const from = boards.get(codes[i]);
+    if (!from) continue;
+    const seen = new Set();
+    for (let j = i + 1; j < codes.length; j += 1) {
+      const to = alights.get(codes[j]);
+      if (!to || codes[j] === codes[i] || seen.has(codes[j])) continue;
+      seen.add(codes[j]);
+      const candidate = { from, to, total: from.walk + to.walk, stops: j - i };
+      if (!best || candidate.total < best.total || (candidate.total === best.total && candidate.stops < best.stops)) best = candidate;
+    }
+  }
+  return best;
+}
+
+function planTrip(map, { from, to, limit = 5 }) {
+  const start = ends(map, from);
+  const finish = ends(map, to);
+  if (!start || !finish) return { error: "unknown_stop" };
+  const boards = new Map(start.map((entry) => [entry.stop.code, entry]));
+  const alights = new Map(finish.map((entry) => [entry.stop.code, entry]));
+  const options = [];
+  for (const service of new Set(start.flatMap((entry) => entry.stop.services))) {
+    let best = null;
+    for (const codes of map.routes.get(service) ?? []) {
+      const found = ride(codes, boards, alights);
+      if (found && (!best || found.total < best.total || (found.total === best.total && found.stops < best.stops))) best = found;
+    }
+    if (best) options.push({ service, total: best.total, stops: best.stops, board: best.from, alight: best.to });
+  }
+  options.sort((a, b) => a.total - b.total || a.stops - b.stops || a.service.localeCompare(b.service, "en", { numeric: true }));
+  const place = ({ stop, walk }) => ({ stop_code: stop.code, name: stop.name, road: stop.road, walk_m: walk });
+  return { options: options.slice(0, limit).map((option) => ({ service: option.service, board: place(option.board), alight: place(option.alight), stops: option.stops })) };
+}
+
+module.exports = { makeCatalogue, planTrip, findStops, fetchBusStops, compact, assemble, REFRESH };

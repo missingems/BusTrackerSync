@@ -3,7 +3,7 @@ const { arrivals } = require("./state");
 const { startBus, STARTER_LIFETIME } = require("./watchStart");
 const { isGone } = require("./apns");
 const { ALERT_TOKEN } = require("./alertFields");
-const { findStops } = require("./aiStops");
+const { findStops, planTrip } = require("./aiStops");
 const { coordinate } = require("./geo");
 
 const LINK = /^[A-Za-z0-9-]{32,64}$/;
@@ -33,10 +33,7 @@ const SWEEP_PAIRING = 15 * 60 * 1000;
 const SWEEP_CAP = 500;
 const SIGNATURE_WINDOW = 60_000;
 const MAX_BODY = 131_072;
-const MAX_FOLDERS = 12;
-const MAX_STOPS = 60;
 const MAX_SERVICES = 40;
-const MAX_TEXT = 80;
 const MAX_CLIENT = 24;
 const MAX_RULES = 5;
 const MAX_RULE_WINDOW = 60;
@@ -85,13 +82,6 @@ function validSecret(value) {
   return typeof value === "string" && value.length >= 32 && value.length <= 256;
 }
 
-function text(value) {
-  if (typeof value !== "string" || CONTROL.test(value)) return null;
-  const trimmed = value.trim();
-  const length = Array.from(trimmed).length;
-  return length >= 1 && length <= MAX_TEXT ? trimmed : null;
-}
-
 function clientName(value) {
   const clean = typeof value === "string" ? value.replace(/[^A-Za-z0-9 .-]/g, "").replace(/ +/g, " ").trim().slice(0, MAX_CLIENT).trim() : "";
   return clean || "Your AI";
@@ -103,46 +93,6 @@ function hostName(value) {
 
 function walkValue(value) {
   return Number.isInteger(value) && value >= 1 && value <= 30 ? value : null;
-}
-
-function favouritesFrom(input) {
-  if (input == null) return { folders: [] };
-  const folders = input.folders ?? [];
-  if (typeof input !== "object" || !Array.isArray(folders) || folders.length > MAX_FOLDERS) return null;
-  let total = 0;
-  const result = [];
-  for (const folder of folders) {
-    const name = text(folder?.name);
-    const stops = folder?.stops ?? [];
-    if (!name || !Array.isArray(stops)) return null;
-    const kept = [];
-    for (const stop of stops) {
-      total += 1;
-      const stopName = text(stop?.name);
-      const road = text(stop?.road);
-      const services = stop?.services ?? [];
-      const walk = stop?.walk ?? null;
-      const valid = total <= MAX_STOPS && STOP.test(stop?.code ?? "") && stopName && road
-        && Array.isArray(services) && services.length <= MAX_SERVICES && services.every((service) => typeof service === "string" && SERVICE.test(service))
-        && (walk === null || walkValue(walk));
-      if (!valid) return null;
-      kept.push({ code: stop.code, name: stopName, road, services: [...new Set(services)], ...(walk === null ? {} : { walk }) });
-    }
-    result.push({ name, stops: kept });
-  }
-  return { folders: result };
-}
-
-function stops(record) {
-  return (record.favourites?.folders ?? []).flatMap((folder) => (folder.stops ?? []).map((stop) => ({ ...stop, services: stop.services ?? [] })));
-}
-
-function shared(record, code, service) {
-  const matches = stops(record).filter((stop) => stop.code === code);
-  if (!matches.length) return null;
-  const services = [...new Set(matches.flatMap((stop) => stop.services))];
-  if (service && !services.includes(service)) return null;
-  return { name: matches[0].name, road: matches[0].road, services, walk: matches.find((stop) => stop.walk)?.walk ?? null };
 }
 
 const stamp = (record) => Math.max(record.updatedAt ?? 0, record.usedAt ?? 0);
@@ -370,9 +320,8 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
 
   async function put(body, response, at) {
     const { link, secret: given, alertToken, environment, transaction, customer, starter, allow, device, takeover } = body;
-    const favourites = favouritesFrom(body.favourites);
     const valid = LINK.test(link ?? "") && validSecret(given) && ALERT_TOKEN.test(alertToken ?? "") && ENVIRONMENTS.includes(environment)
-      && DEVICE.test(device ?? "") && (customer == null || (typeof customer === "string" && CUSTOMER.test(customer))) && (takeover == null || typeof takeover === "boolean") && (starter == null || STARTER.test(starter)) && typeof allow?.alerts === "boolean" && typeof allow?.live === "boolean" && favourites;
+      && DEVICE.test(device ?? "") && (customer == null || (typeof customer === "string" && CUSTOMER.test(customer))) && (takeover == null || typeof takeover === "boolean") && (starter == null || STARTER.test(starter)) && typeof allow?.alerts === "boolean" && typeof allow?.live === "boolean";
     if (!valid) return response.status(400).send("bad link");
 
     let existing = (await links().child(link).get()).val();
@@ -420,7 +369,6 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
         proUntil: check.expires ?? null,
         starter: starter ?? null,
         allow: { alerts: allow.alerts, live: allow.live },
-        favourites: favourites.folders.length ? favourites : null,
         clients: base?.clients ?? null,
         counters: base?.counters ?? null,
         pairing: base?.pairing ?? null,
@@ -433,7 +381,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     if (outcome === "denied") return response.status(404).send("not found");
     if (outcome === "busy") return response.status(503).send("try again");
     if (outcome === "other") return response.status(409).json({ error: "other_device" });
-    log.info?.(`aiLink put ${outcome} ${environment} stops=${favourites.folders.reduce((total, folder) => total + folder.stops.length, 0)}`);
+    log.info?.(`aiLink put ${outcome} ${environment}`);
     return response.status(204).end();
   }
 
@@ -649,13 +597,30 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     return known(record, body.grant, at) ? { fail } : { unlinked: true };
   }
 
-  const listFavourites = (body, at) => readCharge(body.link, body.grant, at, (record) => {
-    const folders = (record.favourites?.folders ?? []).map((folder) => ({
-      name: folder.name,
-      stops: (folder.stops ?? []).map((stop) => ({ stop_code: stop.code, stop_name: stop.name, road: stop.road, services: stop.services ?? [], walk_minutes: stop.walk ?? null })),
-    }));
-    return { shared: folders.some((folder) => folder.stops.length > 0), folders };
-  });
+  async function listFavourites(body, at) {
+    const record = (await links().child(body.link).get()).val();
+    return known(record, body.grant, at) ? { favourites: [] } : UNLINKED;
+  }
+
+  function tripEnd(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    if (value.stop_code !== undefined) return Object.keys(value).length === 1 && typeof value.stop_code === "string" && STOP.test(value.stop_code) ? { stop_code: value.stop_code } : null;
+    return Object.keys(value).length === 2 && typeof value.lat === "number" && typeof value.lon === "number" && coordinate(value.lat, value.lon) ? { lat: value.lat, lon: value.lon } : null;
+  }
+
+  async function planTripTool(body, at) {
+    const from = tripEnd(body.from);
+    const to = tripEnd(body.to);
+    const limit = body.limit ?? 5;
+    if (!from) return { error: "invalid", field: "from" };
+    if (!to) return { error: "invalid", field: "to" };
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_FIND) return { error: "invalid", field: "limit" };
+    const out = await readCharge(body.link, body.grant, at, () => ({ ok: true }));
+    if (!out.ok) return out;
+    const map = await loadStops();
+    if (!map) return { error: "unavailable" };
+    return planTrip(map, { from, to, limit });
+  }
 
   async function findStopsTool(body, at) {
     const query = body.query ?? null;
@@ -822,7 +787,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     const out = await use(body.link, body.grant, at, (current) => {
       const info = located.stop;
       if (!current.allow?.alerts || !current.alertToken) return { out: { error: "alerts_off" } };
-      const minutesWalk = walk ?? shared(current, body.stop_code, body.service)?.walk;
+      const minutesWalk = walk;
       if (!minutesWalk) return { out: { error: "walk_needed" } };
       const rules = current.rules ?? {};
       if (Object.keys(rules).length >= MAX_RULES) return { out: { error: "too_many" } };
@@ -869,6 +834,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     "grant.removed": grantRemoved,
     "tool.list_favourites": listFavourites,
     "tool.find_stops": findStopsTool,
+    "tool.plan_trip": planTripTool,
     "tool.get_arrivals": getArrivals,
     "tool.send_leave_alert": sendLeaveAlert,
     "tool.start_live_activity": startLive,
@@ -905,4 +871,4 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
   };
 }
 
-module.exports = { makeAILinkHandler, makeRevoke, sweep, dropIndex, markUsed, leavePush, charge, refund, shared, favouritesFrom, signature, verified, alive, LINK_LIFETIME };
+module.exports = { makeAILinkHandler, makeRevoke, sweep, dropIndex, markUsed, leavePush, charge, refund, signature, verified, alive, LINK_LIFETIME };

@@ -1,7 +1,7 @@
 const { arrivals } = require("./state");
 const { inPool } = require("./poller");
 const { isGone } = require("./apns");
-const { alive, shared, leavePush, dropIndex, markUsed } = require("./aiLink");
+const { alive, leavePush, dropIndex, markUsed } = require("./aiLink");
 
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -113,7 +113,7 @@ async function pollAIRules({ links, ruleIndex, fetchStop, makeAPNs, now = () => 
     }
     const pro = emulated || (Boolean(record.owner) && (record.proUntil == null || record.proUntil + PRO_GRACE > at));
     if (!record.allow?.alerts || !record.alertToken || !pro) return false;
-    return { record, name: record.rules[id].name ?? shared(record, rule.stop, rule.service)?.name ?? rule.stop };
+    return { record, name: record.rules[id].name ?? rule.stop };
   }
 
   function giveBack(id, before) {

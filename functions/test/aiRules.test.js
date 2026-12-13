@@ -91,7 +91,7 @@ async function setup({ time = "07:45" } = {}) {
   };
   assert.equal((await call("PUT", putBody())).statusCode, 204);
   for (const grant of [G1, G2]) await internal({ op: "grant.created", link: LINK, grant, client: "Claude" });
-  const rule = (extra = {}, grant = G1) => internal({ op: "tool.set_leave_reminder", link: LINK, grant, stop_code: "09037", service: "14", days: ["mon", "tue", "wed", "thu", "fri"], from: "07:30", to: "08:15", ...extra });
+  const rule = (extra = {}, grant = G1) => internal({ op: "tool.set_leave_reminder", link: LINK, grant, stop_code: "09037", service: "14", walk_minutes: 5, days: ["mon", "tue", "wed", "thu", "fri"], from: "07:30", to: "08:15", ...extra });
   const guarded = () => ({ child: (id) => data.links.child(id) });
   const tick = (extra = {}) => pollAIRules({ links: guarded, ruleIndex: () => data.rules, fetchStop, makeAPNs, now: () => clock.at, log, ...extra });
   const link = () => data.links.data[LINK];
@@ -109,9 +109,10 @@ test("creating a rule writes the link copy and the flat index together", async (
   assert.equal(listed.reminders[0].walk_minutes, 5);
 });
 
-test("a rule needs a walk time from the tool or the favourite, never an estimate", async () => {
+test("a rule needs a walk time from the tool, never from favourites or an estimate", async () => {
   const context = await setup();
-  assert.deepEqual(await context.rule({ stop_code: "83139", service: "8" }), { error: "walk_needed" });
+  assert.deepEqual(await context.rule({ stop_code: "83139", service: "8", walk_minutes: undefined }), { error: "walk_needed" });
+  assert.deepEqual(await context.rule({ walk_minutes: undefined }), { error: "walk_needed" });
   assert.deepEqual(context.data.rules.data, {});
   assert.equal((await context.rule({ stop_code: "83139", service: "8", walk_minutes: 7 })).id, "r1");
   assert.equal(context.data.rules.data.r1.walk, 7);

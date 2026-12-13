@@ -127,3 +127,82 @@ test("findStops ranks an exact code first and sorts by distance with a point", (
   assert.equal(typeof near[0].distance_m, "number");
   assert.equal(findStops(map, { query: "victoria" , limit: 5 })[0].distance_m, undefined);
 });
+
+const { planTrip } = require("../src/aiStops");
+
+const spot = (name, lat, lon = 103.8) => [name, "Test Rd", lat, lon];
+const network = () => assemble(
+  {
+    10001: spot("Alpha", 1.3),
+    10002: spot("Bravo", 1.301),
+    10003: spot("Charlie", 1.31),
+    10004: spot("Delta", 1.32),
+    10005: spot("Echo", 1.3205),
+    ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [String(20001 + i), spot(`Near ${i + 1}`, 1.4 + i * 0.0001)])),
+    30001: spot("Far", 1.41),
+  },
+  {
+    1: [["10001", "10002", "10003", "10004"], ["10004", "10003", "10002", "10001"]],
+    T: [["10001", "10004"]],
+    S: [["10001", "10002", "10003", "10005"]],
+    Z: [["10002", "10005"]],
+    X: [["10002", "10001"]],
+    Y: [["10001", "10003"], ["10004", "10002"]],
+    L: [["10001", "10003", "10004", "10001", "10003"]],
+    Q: [["20010", "30001"]],
+    R: [["20003", "30001"]],
+  },
+);
+const names = (result) => result.options.map((option) => `${option.service}:${option.board.stop_code}>${option.alight.stop_code}:${option.stops}`);
+
+test("planTrip rides forward in one direction, best total walk first, then fewest stops, one option per service", () => {
+  const map = network();
+  const out = planTrip(map, { from: { lat: 1.3, lon: 103.8 }, to: { lat: 1.32, lon: 103.8 }, limit: 10 });
+  assert.deepEqual(names(out), ["T:10001>10004:1", "L:10001>10004:2", "1:10001>10004:3", "S:10001>10005:3", "Z:10002>10005:1"]);
+  assert.deepEqual(out.options[0], { service: "T", board: { stop_code: "10001", name: "Alpha", road: "Test Rd", walk_m: 0 }, alight: { stop_code: "10004", name: "Delta", road: "Test Rd", walk_m: 0 }, stops: 1 });
+  assert.ok(out.options[4].board.walk_m > 100 && out.options[4].alight.walk_m > 50);
+  assert.equal(planTrip(map, { from: { lat: 1.3, lon: 103.8 }, to: { lat: 1.32, lon: 103.8 }, limit: 2 }).options.length, 2);
+});
+
+test("planTrip never goes backwards or across directions", () => {
+  const map = network();
+  assert.deepEqual(names(planTrip(map, { from: { stop_code: "10001" }, to: { stop_code: "10002" } })), ["1:10001>10002:1", "S:10001>10002:1"]);
+  assert.deepEqual(names(planTrip(map, { from: { stop_code: "10002" }, to: { stop_code: "10001" } })), ["1:10002>10001:1", "X:10002>10001:1"]);
+  assert.deepEqual(names(planTrip(map, { from: { stop_code: "10001" }, to: { stop_code: "10002" } })).filter((entry) => entry.startsWith("X")), []);
+  assert.deepEqual(names(planTrip(map, { from: { stop_code: "10001" }, to: { stop_code: "10003" } })).filter((entry) => entry.startsWith("Y")), ["Y:10001>10003:1"]);
+  assert.deepEqual(names(planTrip(map, { from: { stop_code: "10001" }, to: { stop_code: "10002" } })).filter((entry) => entry.startsWith("Y") || entry.startsWith("X")), []);
+  assert.deepEqual(names(planTrip(map, { from: { stop_code: "10003" }, to: { stop_code: "10001" } })).filter((entry) => entry.startsWith("T")), []);
+});
+
+test("planTrip handles a loop that visits a stop twice with the nearest later visit", () => {
+  const map = network();
+  const loops = (from, to) => planTrip(map, { from: { stop_code: from }, to: { stop_code: to } }).options.filter((option) => option.service === "L").map((option) => `${option.board.stop_code}>${option.alight.stop_code}:${option.stops}`);
+  assert.deepEqual(loops("10001", "10003"), ["10001>10003:1"]);
+  assert.deepEqual(loops("10003", "10001"), ["10003>10001:2"]);
+  assert.deepEqual(loops("10004", "10003"), ["10004>10003:2"]);
+  assert.deepEqual(loops("10003", "10004"), ["10003>10004:1"]);
+  assert.deepEqual(loops("10001", "10001"), []);
+});
+
+test("planTrip accepts a stop code at either end, and a stop code with a point", () => {
+  const map = network();
+  const out = planTrip(map, { from: { stop_code: "10001" }, to: { lat: 1.32, lon: 103.8 } });
+  assert.deepEqual(names(out), ["T:10001>10004:1", "L:10001>10004:2", "1:10001>10004:3", "S:10001>10005:3"]);
+  assert.equal(out.options[0].board.walk_m, 0);
+  assert.deepEqual(planTrip(map, { from: { stop_code: "99999" }, to: { stop_code: "10001" } }), { error: "unknown_stop" });
+  assert.deepEqual(planTrip(map, { from: { stop_code: "10001" }, to: { stop_code: "99999" } }), { error: "unknown_stop" });
+});
+
+test("planTrip is empty when an end is further than 500 m from every stop", () => {
+  const map = network();
+  assert.deepEqual(planTrip(map, { from: { lat: 1.36, lon: 103.8 }, to: { lat: 1.32, lon: 103.8 } }), { options: [] });
+  assert.deepEqual(planTrip(map, { from: { lat: 1.3, lon: 103.8 }, to: { lat: 1.36, lon: 103.8 } }), { options: [] });
+  assert.deepEqual(planTrip(map, { from: { lat: 1.36, lon: 103.8 }, to: { lat: 1.37, lon: 103.8 } }), { options: [] });
+});
+
+test("planTrip looks only at the 8 nearest stops to a point", () => {
+  const map = network();
+  const found = (service) => names(planTrip(map, { from: { lat: 1.4, lon: 103.8 }, to: { lat: 1.41, lon: 103.8 } })).some((entry) => entry.startsWith(`${service}:`));
+  assert.equal(found("R"), true);
+  assert.equal(found("Q"), false);
+});
