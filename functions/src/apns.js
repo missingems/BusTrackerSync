@@ -198,15 +198,41 @@ function arrivalHeaders({ id, fire, now }) {
   };
 }
 
-function joinBusNames(services) {
-  if (services.length === 0) return "";
-  if (services.length === 1) return `Bus ${services[0]}`;
-  return `Bus ${services.slice(0, -1).join(", ")} and ${services[services.length - 1]}`;
+const STOP_BODY_NAMED = 4;
+
+function stopMinutes(time, at) {
+  return `${Math.max(1, Math.floor((time - at) / 60_000))} min`;
 }
 
-function stopWhen(time, at, due) {
-  if (time <= at) return due;
-  return `${Math.max(1, Math.floor((time - at) / 60_000))} min`;
+function joinNames(names) {
+  return names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+function withMore(names, more) {
+  return joinNames(more > 0 ? [...names, `${more} more`] : names);
+}
+
+function stopBody(items, at) {
+  const sorted = [...items].sort((a, b) => a.time - b.time);
+  const due = sorted.filter((item) => item.time <= at);
+  const later = sorted.filter((item) => item.time > at);
+  let lead;
+  let slots = STOP_BODY_NAMED;
+  if (due.length >= 2) {
+    const names = due.slice(0, STOP_BODY_NAMED).map((item) => item.service);
+    slots -= names.length;
+    lead = `Buses ${withMore(names, due.length - names.length)} are arriving now.`;
+  } else if (due.length === 1) {
+    slots -= 1;
+    lead = `Bus ${due[0].service} is arriving now.`;
+  } else {
+    slots -= 1;
+    lead = `Bus ${later[0].service} arrives in ${stopMinutes(later[0].time, at)}.`;
+    later.shift();
+  }
+  if (later.length === 0) return lead;
+  const named = later.slice(0, slots).map((item) => `${item.service} in ${stopMinutes(item.time, at)}`);
+  return `${lead} Then ${withMore(named, later.length - named.length)}.`;
 }
 
 function stopArrivalPayload({ registration, id, fire, now }) {
@@ -220,7 +246,7 @@ function stopArrivalPayload({ registration, id, fire, now }) {
     return {
       service: item.service,
       eta: Math.round(item.time / 1000),
-      ...(position ?? {}),
+      ...(position ? { lat: Math.round(position.lat * 1e5) / 1e5, lng: Math.round(position.lng * 1e5) / 1e5 } : {}),
       operator: item.operator || null,
       load: bus.Load || null,
       type: bus.Type || null,
@@ -231,26 +257,7 @@ function stopArrivalPayload({ registration, id, fire, now }) {
   });
 
   const title = stopName ?? `Stop ${stopCode}`;
-  let body;
-  if (buses.length === 1) {
-    const single = fire.buses[0];
-    const when = single.time <= at ? "now" : `in ${stopWhen(single.time, at, "now")}`;
-    const away = Number.isInteger(single.stopsAway) && single.stopsAway > 0
-      ? ` (${single.stopsAway === 1 ? "1 stop away" : `${single.stopsAway} stops away`})`
-      : "";
-    body = `Bus ${single.service} is arriving ${when}${away}`;
-  } else {
-    const soonest = Math.min(...fire.buses.map((item) => item.time));
-    const first = soonest <= at ? "now" : `in ${stopWhen(soonest, at, "now")}`;
-    const headline = `${joinBusNames(buses.map((bus) => bus.service))} are arriving, first ${first}`;
-    const details = fire.buses.map((item) => {
-      const away = Number.isInteger(item.stopsAway) && item.stopsAway > 0
-        ? ` (${item.stopsAway === 1 ? "1 stop" : `${item.stopsAway} stops`})`
-        : "";
-      return `${item.service}: ${stopWhen(item.time, at, "Arr")}${away}`;
-    }).join(" · ");
-    body = `${headline}\n${details}`;
-  }
+  const body = stopBody(fire.buses, at);
 
   return {
     aps: {

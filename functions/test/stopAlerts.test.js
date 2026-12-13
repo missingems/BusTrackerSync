@@ -151,10 +151,7 @@ test("stopArrivalAlert groups incoming buses within window, includes stopsAway, 
   const payload = stopArrivalPayload({ registration: reg, id: "stop-12345678", fire: first.fire, now });
   assert.equal(payload.aps.category, "STOP_ARRIVING");
   assert.equal(payload.aps.alert.title, "Blk 147");
-  assert.equal(
-    payload.aps.alert.body,
-    "Bus 13, 133 and 145 are arriving, first in 1 min\n13: 1 min (1 stop) · 133: 2 min (2 stops) · 145: 3 min (3 stops)",
-  );
+  assert.equal(payload.aps.alert.body, "Bus 13 arrives in 1 min. Then 133 in 2 min and 145 in 3 min.");
   assert.equal(payload.arrival.kind, "stop");
   assert.equal(payload.arrival.buses.length, 3);
   assert.equal(payload.arrival.buses[1].stopsAway, 2);
@@ -181,7 +178,7 @@ test("stopArrivalAlert groups incoming buses within window, includes stopsAway, 
   assert.deepEqual(second.fire.buses.map((b) => b.service), ["13", "133", "145", "52"]);
 });
 
-test("stopArrivalPayload formats single bus clearly with stops away", () => {
+test("stopArrivalPayload names a single bus without stop counts", () => {
   const payload = stopArrivalPayload({
     registration: { stopCode: "52051", stopName: "Blk 147" },
     id: "stop-12345678",
@@ -193,7 +190,7 @@ test("stopArrivalPayload formats single bus clearly with stops away", () => {
     now,
   });
   assert.equal(payload.aps.alert.title, "Blk 147");
-  assert.equal(payload.aps.alert.body, "Bus 13 is arriving in 2 min (2 stops away)");
+  assert.equal(payload.aps.alert.body, "Bus 13 arrives in 2 min.");
 });
 
 test("pollRound sends stop alert push alongside stop Live Activity and respects gone Live Activity", async () => {
@@ -319,30 +316,82 @@ function runStopPolls(reg, steps) {
   });
 }
 
-test("stopArrivalPayload headline uses polled minutes only, never the alert window", () => {
-  const registration = { stopCode: "52051", stopName: "Blk 147" };
-  const fire = {
-    n: 1,
-    window: 15,
-    buses: [
-      { service: "10e", operator: "SBST", bus: makeBus(now + 60_000), time: now + 60_000 },
-      { service: "174e", operator: "SBST", bus: makeBus(now + 120_000), time: now + 120_000 },
-      { service: "963R", operator: "SBST", bus: makeBus(now + 150_000), time: now + 150_000 },
-    ],
-  };
-  const payload = stopArrivalPayload({ registration, id: "stop-12345678", fire, now });
-  assert.equal(payload.aps.alert.body, "Bus 10e, 174e and 963R are arriving, first in 1 min\n10e: 1 min · 174e: 2 min · 963R: 2 min");
-  assert.equal(payload.aps.alert.body.includes("15"), false);
-  assert.equal("interruption-level" in payload.aps, false);
+test("stopArrivalPayload body is one or two plain sentences from polled times only", () => {
+  const registration = { stopCode: "09047", stopName: "Orchard Stn/Tang Plaza" };
+  const entry = (service, ms, extra = {}) => ({ service, operator: "SBST", bus: makeBus(now + ms), time: now + ms, ...extra });
+  const body = (buses, at = now) => stopArrivalPayload({ registration, id: "stop-12345678", fire: { n: 1, window: 15, buses }, now: at }).aps.alert.body;
 
-  const two = stopArrivalPayload({ registration, id: "stop-12345678", fire: { ...fire, buses: fire.buses.slice(0, 2) }, now });
-  assert.equal(two.aps.alert.body.split("\n")[0], "Bus 10e and 174e are arriving, first in 1 min");
+  assert.equal(body([entry("190", -10_000)]), "Bus 190 is arriving now.");
+  assert.equal(body([entry("190", 180_000)]), "Bus 190 arrives in 3 min.");
+  assert.equal(body([entry("190", 20_000)]), "Bus 190 arrives in 1 min.");
 
-  const due = stopArrivalPayload({ registration, id: "stop-12345678", fire: { ...fire, buses: [{ ...fire.buses[0], time: now - 10_000 }, fire.buses[1]] }, now });
-  assert.equal(due.aps.alert.body, "Bus 10e and 174e are arriving, first now\n10e: Arr · 174e: 2 min");
+  assert.equal(
+    body([entry("190", -10_000), entry("174", 60_000), entry("36", 120_000), entry("77", 180_000)]),
+    "Bus 190 is arriving now. Then 174 in 1 min, 36 in 2 min and 77 in 3 min.",
+  );
+  assert.equal(
+    body([entry("190", 120_000), entry("174", 240_000), entry("36", 360_000)]),
+    "Bus 190 arrives in 2 min. Then 174 in 4 min and 36 in 6 min.",
+  );
+  assert.equal(body([entry("190", 120_000), entry("174", 240_000)]), "Bus 190 arrives in 2 min. Then 174 in 4 min.");
+  assert.equal(
+    body([entry("36", 120_000), entry("190", -10_000), entry("174", 60_000)]),
+    "Bus 190 is arriving now. Then 174 in 1 min and 36 in 2 min.",
+  );
+  assert.equal(
+    body([entry("190", -10_000), entry("174", 60_000), entry("36", 120_000), entry("77", 180_000), entry("12", 240_000), entry("7", 300_000)]),
+    "Bus 190 is arriving now. Then 174 in 1 min, 36 in 2 min, 77 in 3 min and 2 more.",
+  );
+  assert.equal(
+    body([entry("190", 60_000), entry("174", 120_000), entry("36", 180_000), entry("77", 240_000), entry("12", 300_000)]),
+    "Bus 190 arrives in 1 min. Then 174 in 2 min, 36 in 3 min, 77 in 4 min and 1 more.",
+  );
+  assert.equal(
+    body([entry("190", -10_000), entry("174", 60_000), entry("36", 120_000), entry("77", 180_000), entry("12", 240_000)]),
+    "Bus 190 is arriving now. Then 174 in 1 min, 36 in 2 min, 77 in 3 min and 1 more.",
+  );
 
-  const sub = stopArrivalPayload({ registration, id: "stop-12345678", fire: { ...fire, buses: [{ ...fire.buses[0], time: now + 20_000 }] }, now });
-  assert.equal(sub.aps.alert.body, "Bus 10e is arriving in 1 min");
+  assert.equal(body([entry("190", -10_000), entry("174", -5_000)]), "Buses 190 and 174 are arriving now.");
+  assert.equal(body([entry("190", -10_000), entry("174", -5_000), entry("36", 0)]), "Buses 190, 174 and 36 are arriving now.");
+  assert.equal(body([entry("190", -10_000), entry("174", -5_000), entry("36", 60_000)]), "Buses 190 and 174 are arriving now. Then 36 in 1 min.");
+
+  assert.equal(
+    body([entry("190", -10_000), entry("174", -5_000), entry("36", -1_000), entry("77", 0), entry("12", 60_000)]),
+    "Buses 190, 174, 36 and 77 are arriving now. Then 1 more.",
+  );
+
+  const text = body([entry("10e", 60_000, { stopsAway: 3 }), entry("174e", 120_000, { stopsAway: 2 })]);
+  assert.equal(text, "Bus 10e arrives in 1 min. Then 174e in 2 min.");
+  assert.equal(text.includes("15"), false);
+  assert.equal(/stop|:|\n/.test(text), false);
+});
+
+test("stopArrivalPayload keeps reported bus coordinates at 5 dp and leaves unreported buses without any", () => {
+  const registration = { stopCode: "09047", stopName: "Orchard Stn/Tang Plaza" };
+  const buses = [
+    { service: "190", operator: "SBST", bus: makeBus(now + 60_000, { Latitude: "1.3040123456", Longitude: "103.8318987654" }), time: now + 60_000 },
+    { service: "174", operator: "SBST", bus: makeBus(now + 120_000, { Latitude: "0", Longitude: "0" }), time: now + 120_000 },
+  ];
+  const payload = stopArrivalPayload({ registration, id: "stop-12345678", fire: { n: 1, window: 15, buses }, now });
+  assert.deepEqual([payload.arrival.buses[0].lat, payload.arrival.buses[0].lng], [1.30401, 103.8319]);
+  assert.equal("lat" in payload.arrival.buses[1], false);
+  assert.equal("lng" in payload.arrival.buses[1], false);
+  assert.equal(payload.aps.category, "STOP_ARRIVING");
+  assert.equal(payload.arrival.kind, "stop");
+});
+
+test("stopArrivalPayload worst case stays far under the APNs 4 KB limit", () => {
+  const registration = { stopCode: "09047", stopName: "Orchard Stn/Tang Plaza, Opp Very Long Building Name Plaza Tower" };
+  const buses = ["190", "174e", "963R", "NR7", "CT18", "10e"].map((service, index) => ({
+    service,
+    operator: "SBST",
+    stopsAway: 12 + index,
+    bus: makeBus(now + (index + 1) * 60_000, { Latitude: "1.30401234", Longitude: "103.83189876" }),
+    time: now + (index + 1) * 60_000,
+  }));
+  const payload = stopArrivalPayload({ registration, id: "stop-0123456789abcdef", fire: { n: 5, window: 15, buses }, now });
+  assert.ok(Buffer.byteLength(JSON.stringify(payload)) < 2000);
+  assert.ok(Buffer.byteLength(JSON.stringify(payload)) < 4096);
 });
 
 test("stopArrivalAlert does not re-alert a bus whose ETA jumps later", () => {
