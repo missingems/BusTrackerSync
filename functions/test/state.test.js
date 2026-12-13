@@ -5,6 +5,7 @@ const crypto = require("node:crypto");
 const { APNs, payloadFor, isGone } = require("../src/apns");
 const { memoryRef } = require("./support/memory-ref");
 const { pollRound, pollFor, fetchStop } = require("../src/poller");
+const { alertFields: alertFieldsFor } = require("../src/alertFields");
 
 const now = Date.parse("2026-11-02T08:00:00Z");
 const iso = (ms) => new Date(ms).toISOString().replace("Z", "+00:00");
@@ -609,7 +610,7 @@ test("the content state carries the third bus encoded like the second, and omits
 });
 
 test("stopsAway comes from the chosen bus's reported position and the stored route, and is omitted when it cannot be computed", () => {
-  const withRoute = registration({ routeStops: route });
+  const withRoute = registration({ routeStops: route, liveStops: true });
   const service = (extra) => ({ NextBus: located(now + 75_000, "103.8490", extra), NextBus2: located(now + 400_000, "103.8418") });
   const result = next(withRoute, service(), now);
   assert.equal(result.contentState.stopsAway, 1);
@@ -626,7 +627,7 @@ test("stopsAway comes from the chosen bus's reported position and the stored rou
 
 test("a change in the third bus or the stops away pushes an update", () => {
   const base = { arrival: now + 300_000, following: now + 600_000, third: now + 900_000, stopsAway: 3, load: "SEA", vehicle: "SD" };
-  const reg = (last, extra = {}) => registration({ routeStops: route, last, lastPushAt: now - 20_000, ...extra });
+  const reg = (last, extra = {}) => registration({ routeStops: route, liveStops: true, last, lastPushAt: now - 20_000, ...extra });
   const service = (third, lng = "103.8418") => ({ NextBus: located(now + 300_000, lng), NextBus2: bus(now + 600_000), ...(third ? { NextBus3: bus(third) } : {}) });
   assert.equal(next(reg(base), service(now + 900_000), now).action, "none");
   assert.equal(next(reg(base), service(now + 910_000), now).action, "none");
@@ -641,7 +642,7 @@ test("a change in the third bus or the stops away pushes an update", () => {
 });
 
 test("the pushed payload with every field stays far under the 4 KB Live Activity limit and decodes as plain JSON", () => {
-  const result = next(registration({ routeStops: route }), { NextBus: located(now + 75_000, "103.8490", { Load: "LSD", Type: "BD" }), NextBus2: bus(now + 400_000), NextBus3: bus(now + 900_000) }, now);
+  const result = next(registration({ routeStops: route, liveStops: true }), { NextBus: located(now + 75_000, "103.8490", { Load: "LSD", Type: "BD" }), NextBus2: bus(now + 400_000), NextBus3: bus(now + 900_000) }, now);
   const payload = payloadFor(result, now);
   const size = Buffer.byteLength(JSON.stringify(payload));
   assert.ok(size < 400, `payload ${size} bytes`);
@@ -650,7 +651,7 @@ test("the pushed payload with every field stays far under the 4 KB Live Activity
 });
 
 test("a polled round stores the third bus and stops away and sends them", async () => {
-  const ref = memoryRef({ a: registration({ routeStops: route }) });
+  const ref = memoryRef({ a: registration({ routeStops: route, liveStops: true }) });
   const pushes = [];
   await pollRound({
     ref,
@@ -665,4 +666,14 @@ test("a polled round stores the third bus and stops away and sends them", async 
   assert.equal(pushes[0].payload.aps["content-state"].third, appleDate(now + 900_000));
   assert.equal(ref.data.a.last.stopsAway, 1);
   assert.equal(ref.data.a.last.third, now + 900_000);
+});
+
+test("stops away is not pushed to a build that did not say it shows it", () => {
+  const now = Date.now();
+  const reg = { token: "t", service: "190", stopCode: "09047", environment: "production", since: now - 60_000, createdAt: now - 60_000, tracked: now + 75_000, routeStops: [[1.3, 103.84], [1.3, 103.85]] };
+  const service = { NextBus: { EstimatedArrival: new Date(now + 75_000).toISOString(), Latitude: "1.3", Longitude: "103.8490" } };
+  assert.equal("stopsAway" in next(reg, service, now).contentState, false);
+  assert.equal(alertFieldsFor({ caps: ["third"] }).liveStops, null);
+  assert.equal(alertFieldsFor({ caps: ["third", "stopsAway"] }).liveStops, true);
+  assert.equal(alertFieldsFor({ caps: "stopsAway" }).liveStops, null);
 });

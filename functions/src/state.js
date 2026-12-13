@@ -212,7 +212,7 @@ function next(registration, service, now) {
       dismissalDate: now + LINGERING,
     };
   }
-  const away = registration.routeStops
+  const away = registration.liveStops === true && registration.routeStops
     ? stopsAway(coordinate(chosen.bus.Latitude, chosen.bus.Longitude), registration.routeStops, { etaSeconds: Math.max(0, (chosen.time - now) / 1000) })
     : null;
   const snapshot = {

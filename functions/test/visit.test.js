@@ -74,7 +74,7 @@ test("stops away follows the chosen visit's bus position", () => {
   const route = [[1.3000, 103.8400], [1.3000, 103.8436], [1.3000, 103.8472], [1.3000, 103.8508]];
   const located = (ms, visit, lng) => bus(ms, visit, { Latitude: "1.3000", Longitude: lng });
   const service = { NextBus: located(m(1), "2", "103.8490"), NextBus2: located(m(4), "1", "103.8418") };
-  const away = (visit) => next(registration({ visit, routeStops: route, tracked: visit === 2 ? m(1) : m(4) }), service, now).contentState.stopsAway;
+  const away = (visit) => next(registration({ visit, routeStops: route, liveStops: true, tracked: visit === 2 ? m(1) : m(4) }), service, now).contentState.stopsAway;
   assert.equal(away(2), 1);
   assert.equal(away(1), 3);
 });
