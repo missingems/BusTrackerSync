@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { next, isNewBus, appleDate, staleDate, FAR_POLL } = require("../src/state");
+const { next, isNewBus, appleDate, staleDate, FAR_POLL, mergedService } = require("../src/state");
 const crypto = require("node:crypto");
 const { APNs, payloadFor, isGone } = require("../src/apns");
 const { memoryRef } = require("./support/memory-ref");
@@ -419,4 +419,58 @@ test("the poller remembers the following bus so a slip is not mistaken for a rol
   await pollRound({ ...options, now: () => later, fetcher: async () => [{ ServiceNo: "15", NextBus: bus(later + 100_000), NextBus2: bus(now + 360_000) }] });
   assert.equal(ref.data.a.served, 0);
   assert.equal(ref.data.a.tracked, later + 100_000);
+});
+
+test("a service listed twice is read as one list, soonest bus first", () => {
+  const first = { ServiceNo: "15", Operator: "SBST", NextBus: bus(now + 600_000, { VisitNumber: "1" }), NextBus2: bus(now + 1_200_000, { VisitNumber: "1" }) };
+  const second = { ServiceNo: "15", Operator: "SBST", NextBus: bus(now + 90_000, { VisitNumber: "2" }), NextBus2: bus(now + 700_000, { VisitNumber: "2" }) };
+  const merged = mergedService([first, second], "15");
+  assert.deepEqual([merged.NextBus, merged.NextBus2, merged.NextBus3].map((item) => item.EstimatedArrival), [iso(now + 90_000), iso(now + 600_000), iso(now + 700_000)]);
+  assert.equal(mergedService([first], "15"), first);
+  assert.equal(mergedService([first], "16"), undefined);
+  assert.equal(mergedService([first, { ...first }], "15").NextBus3, undefined);
+  const result = next(registration({ tracked: now + 600_000 }), merged, now);
+  assert.equal(result.tracked, now + 90_000);
+  assert.equal(result.contentState.arrival, appleDate(now + 90_000));
+  assert.equal(result.contentState.following, appleDate(now + 600_000));
+});
+
+test("the bus activity follows the soonest bus of a service listed twice", async () => {
+  const ref = memoryRef({ a: registration({ tracked: now + 600_000 }) });
+  const pushes = [];
+  await pollRound({
+    ref,
+    accountKey: "k",
+    apns: { send: async (push) => { pushes.push(push); return { status: 200 }; } },
+    fetcher: async () => [
+      { ServiceNo: "15", Operator: "SBST", NextBus: bus(now + 600_000), NextBus2: bus(now + 1_200_000) },
+      { ServiceNo: "15", Operator: "SBST", NextBus: bus(now + 90_000) },
+    ],
+    now: () => now,
+    log: {},
+  });
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0].payload.aps["content-state"].arrival, appleDate(now + 90_000));
+  assert.equal(pushes[0].payload.aps["content-state"].following, appleDate(now + 600_000));
+  assert.equal(ref.data.a.tracked, now + 90_000);
+});
+
+test("the single-bus arrival alert fires for the soonest bus of a service listed twice", async () => {
+  const ref = memoryRef({ a: registration({ tracked: now + 600_000, alertToken: "cd".repeat(40), alertLeads: [0], alertStops: null }) });
+  const sent = [];
+  await pollRound({
+    ref,
+    accountKey: "k",
+    apns: { send: async (push) => { sent.push(push); return { status: 200 }; } },
+    fetcher: async () => [
+      { ServiceNo: "15", Operator: "SBST", NextBus: bus(now + 600_000) },
+      { ServiceNo: "15", Operator: "GAS", NextBus: bus(now + 30_000) },
+    ],
+    now: () => now,
+    log: {},
+  });
+  const alerts = sent.filter((push) => push.pushType === "alert");
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].payload.arrival.eta, Math.round((now + 30_000) / 1000));
+  assert.equal(alerts[0].payload.arrival.operator, "GAS");
 });

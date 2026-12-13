@@ -58,6 +58,28 @@ function arrivals(service) {
     .sort((a, b) => a.time - b.time);
 }
 
+function mergedService(services, serviceNo) {
+  const entries = (services ?? []).filter((service) => service?.ServiceNo === serviceNo);
+  if (entries.length <= 1) return entries[0];
+  const seen = new Set();
+  const merged = entries
+    .flatMap((entry) => arrivals(entry).map((item) => ({ ...item, operator: entry.Operator || null })))
+    .sort((a, b) => a.time - b.time)
+    .filter(({ bus, time }) => {
+      const key = [time, bus.Latitude, bus.Longitude, bus.VisitNumber, bus.Type, bus.Load].join("|");
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  return {
+    ServiceNo: serviceNo,
+    Operator: merged[0]?.operator || entries.find((entry) => entry.Operator)?.Operator || "",
+    NextBus: merged[0]?.bus,
+    NextBus2: merged[1]?.bus,
+    NextBus3: merged[2]?.bus,
+  };
+}
+
 function isNewBus({ previous, following, chosen, now }) {
   const gap = chosen - previous;
   if (!(gap > ROLLOVER_GAP)) return false;
@@ -364,9 +386,10 @@ function stopArrivalAlert(registration, services, now) {
 
   const cutoff = leadWindow(registration.alertWindow);
   const current = new Map();
-  for (const service of services ?? []) {
-    const serviceNo = service?.ServiceNo;
-    if (typeof serviceNo !== "string" || !SERVICE_NO.test(serviceNo) || current.has(serviceNo)) continue;
+  const serviceNos = new Set((services ?? []).map((entry) => entry?.ServiceNo));
+  for (const serviceNo of serviceNos) {
+    if (typeof serviceNo !== "string" || !SERVICE_NO.test(serviceNo)) continue;
+    const service = mergedService(services, serviceNo);
     const list = arrivals(service).filter(({ time }) => time >= now - DEPARTED_AFTER);
     if (!list[0]) continue;
     current.set(serviceNo, {
@@ -459,4 +482,4 @@ function stopArrivalAlert(registration, services, now) {
   return { stopAlerts, fire, changed };
 }
 
-module.exports = { arrivals, BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, stopArrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, STOP_ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
+module.exports = { arrivals, mergedService, BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, stopArrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, STOP_ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };

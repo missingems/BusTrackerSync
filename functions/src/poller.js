@@ -1,4 +1,4 @@
-const { next, nextStop, arrivalAlert, stopArrivalAlert } = require("./state");
+const { next, nextStop, arrivalAlert, stopArrivalAlert, mergedService } = require("./state");
 const { payloadFor, arrivalPayload, arrivalHeaders, stopArrivalPayload, stopArrivalHeaders, isGone } = require("./apns");
 
 const LTA_URL = "https://datamall2.mytransport.sg/ltaodataservice/v3/BusArrival";
@@ -185,7 +185,7 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
       stats.activities += 1;
       const at = now();
       const stop = registration.kind === "stop";
-      const service = stop ? null : services.find((candidate) => candidate.ServiceNo === registration.service);
+      const service = stop ? null : mergedService(services, registration.service);
       const result = stop ? nextStop(registration, services, at) : next(registration, service, at);
       const fire = !stop && result.action !== "end" ? await commitArrivalAlert({ ref, id, registration, service, at, stats, log }) : null;
       const stopFire = stop && result.action !== "end" ? await commitStopArrivalAlert({ ref, id, registration, services, at, stats, log }) : null;

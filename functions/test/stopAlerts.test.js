@@ -590,3 +590,34 @@ test("stop alerts stay without mutable-content so they keep the app icon", () =>
   });
   assert.equal("mutable-content" in payload.aps, false);
 });
+
+test("a service listed twice at the stop is judged on its soonest bus across both entries", () => {
+  const reg = {
+    kind: "stop",
+    token: TOKEN,
+    stopCode: "52051",
+    stopName: "Blk 147",
+    environment: "sandbox",
+    expires: now + 1_200_000,
+    createdAt: now - 60_000,
+    alertToken: ALERT_TOKEN,
+    alertWindow: 3,
+  };
+  const services = [
+    { ServiceNo: "13", Operator: "SBST", NextBus: makeBus(now + 600_000, { VisitNumber: "1" }), NextBus2: makeBus(now + 1_200_000, { VisitNumber: "1" }) },
+    { ServiceNo: "13", Operator: "SBST", NextBus: makeBus(now + 90_000, { VisitNumber: "2" }) },
+  ];
+  const result = stopArrivalAlert(reg, services, now);
+  assert.ok(result.fire);
+  assert.deepEqual(result.fire.buses.map((bus) => [bus.service, bus.time]), [["13", now + 90_000]]);
+  assert.equal(result.fire.buses[0].bus.VisitNumber, "2");
+  assert.equal(Object.keys(result.stopAlerts.seen).length, 1);
+  assert.equal(result.stopAlerts.seen["13"][0].eta, now + 90_000);
+  assert.equal(result.stopAlerts.seen["13"][0].next, now + 600_000);
+
+  const reversed = stopArrivalAlert(reg, [...services].reverse(), now);
+  assert.deepEqual(reversed.fire.buses.map((bus) => bus.time), [now + 90_000]);
+
+  const twin = stopArrivalAlert(reg, [services[1], services[1]], now);
+  assert.equal(twin.stopAlerts.seen["13"][0].next, undefined);
+});
