@@ -106,11 +106,11 @@ async function revenueCatCheck({ customer, secret, fetcher = fetch, now = Date.n
 
 async function proStatus({ transaction, customer, secret, fetcher, now = Date.now() }) {
   const apple = await proCheck(transaction, now);
-  if (apple.owner) return { owner: apple.owner, expires: apple.expires ?? null };
+  if (apple.owner) return { owner: apple.owner, expires: apple.expires ?? null, proof: "apple" };
   if (customer == null || !secret) return { owner: null, expires: null };
   const found = await revenueCatCheck({ customer, secret, fetcher, now });
   if (found.unavailable) return { owner: null, expires: null, unavailable: true };
-  return { owner: found.owner, expires: found.expires ?? null };
+  return found.owner ? { owner: found.owner, expires: found.expires ?? null, proof: "revenuecat" } : { owner: null, expires: null };
 }
 
 module.exports = { proOwner, proCheck, proStatus, revenueCatCheck, refusal, owner, entitled, PRO_PRODUCT_IDS };

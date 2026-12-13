@@ -109,15 +109,16 @@ test("creating a rule writes the link copy and the flat index together", async (
   assert.equal(listed.reminders[0].walk_minutes, 5);
 });
 
-test("a rule needs a walk time from the tool, never from favourites or an estimate", async () => {
+test("a rule needs a walk time from the tool or the favourite, never an estimate", async () => {
   const context = await setup();
   assert.deepEqual(await context.rule({ stop_code: "83139", service: "8", walk_minutes: undefined }), { error: "walk_needed" });
-  assert.deepEqual(await context.rule({ walk_minutes: undefined }), { error: "walk_needed" });
   assert.deepEqual(context.data.rules.data, {});
-  assert.equal((await context.rule({ stop_code: "83139", service: "8", walk_minutes: 7 })).id, "r1");
-  assert.equal(context.data.rules.data.r1.walk, 7);
-  assert.equal((await context.rule({ walk_minutes: 9 })).id, "r2");
-  assert.equal(context.data.rules.data.r2.walk, 9);
+  assert.equal((await context.rule({ walk_minutes: undefined })).id, "r1");
+  assert.equal(context.data.rules.data.r1.walk, 5);
+  assert.equal((await context.rule({ stop_code: "83139", service: "8", walk_minutes: 7 })).id, "r2");
+  assert.equal(context.data.rules.data.r2.walk, 7);
+  assert.equal((await context.rule({ walk_minutes: 9 })).id, "r3");
+  assert.equal(context.data.rules.data.r3.walk, 9);
 });
 
 test("a link holds at most 5 rules, and a window never crosses midnight", async () => {

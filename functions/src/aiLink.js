@@ -31,6 +31,9 @@ const PAIR_WINDOW = 10 * 60 * 1000;
 const MAX_TRIES = 5;
 const SWEEP_PAIRING = 15 * 60 * 1000;
 const SWEEP_CAP = 500;
+const MAX_FOLDERS = 12;
+const MAX_STOPS = 60;
+const MAX_TEXT = 80;
 const SIGNATURE_WINDOW = 60_000;
 const MAX_BODY = 131_072;
 const MAX_SERVICES = 40;
@@ -82,6 +85,13 @@ function validSecret(value) {
   return typeof value === "string" && value.length >= 32 && value.length <= 256;
 }
 
+function text(value) {
+  if (typeof value !== "string" || CONTROL.test(value)) return null;
+  const trimmed = value.trim();
+  const length = Array.from(trimmed).length;
+  return length >= 1 && length <= MAX_TEXT ? trimmed : null;
+}
+
 function clientName(value) {
   const clean = typeof value === "string" ? value.replace(/[^A-Za-z0-9 .-]/g, "").replace(/ +/g, " ").trim().slice(0, MAX_CLIENT).trim() : "";
   return clean || "Your AI";
@@ -93,6 +103,46 @@ function hostName(value) {
 
 function walkValue(value) {
   return Number.isInteger(value) && value >= 1 && value <= 30 ? value : null;
+}
+
+function favouritesFrom(input) {
+  if (input == null) return { folders: [] };
+  const folders = input.folders ?? [];
+  if (typeof input !== "object" || !Array.isArray(folders) || folders.length > MAX_FOLDERS) return null;
+  let total = 0;
+  const result = [];
+  for (const folder of folders) {
+    const name = text(folder?.name);
+    const stops = folder?.stops ?? [];
+    if (!name || !Array.isArray(stops)) return null;
+    const kept = [];
+    for (const stop of stops) {
+      total += 1;
+      const stopName = text(stop?.name);
+      const road = text(stop?.road);
+      const services = stop?.services ?? [];
+      const walk = stop?.walk ?? null;
+      const valid = total <= MAX_STOPS && STOP.test(stop?.code ?? "") && stopName && road
+        && Array.isArray(services) && services.length <= MAX_SERVICES && services.every((service) => typeof service === "string" && SERVICE.test(service))
+        && (walk === null || walkValue(walk));
+      if (!valid) return null;
+      kept.push({ code: stop.code, name: stopName, road, services: [...new Set(services)], ...(walk === null ? {} : { walk }) });
+    }
+    result.push({ name, stops: kept });
+  }
+  return { folders: result };
+}
+
+function stops(record) {
+  return (record.favourites?.folders ?? []).flatMap((folder) => (folder.stops ?? []).map((stop) => ({ ...stop, services: stop.services ?? [] })));
+}
+
+function shared(record, code, service) {
+  const matches = stops(record).filter((stop) => stop.code === code);
+  if (!matches.length) return null;
+  const services = [...new Set(matches.flatMap((stop) => stop.services))];
+  if (service && !services.includes(service)) return null;
+  return { name: matches[0].name, road: matches[0].road, services, walk: matches.find((stop) => stop.walk)?.walk ?? null };
 }
 
 const stamp = (record) => Math.max(record.updatedAt ?? 0, record.usedAt ?? 0);
@@ -320,8 +370,9 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
 
   async function put(body, response, at) {
     const { link, secret: given, alertToken, environment, transaction, customer, starter, allow, device, takeover } = body;
+    const favourites = body.favourites === undefined && body.shared != null ? favouritesFrom(body.shared) ?? { folders: [] } : favouritesFrom(body.favourites);
     const valid = LINK.test(link ?? "") && validSecret(given) && ALERT_TOKEN.test(alertToken ?? "") && ENVIRONMENTS.includes(environment)
-      && DEVICE.test(device ?? "") && (customer == null || (typeof customer === "string" && CUSTOMER.test(customer))) && (takeover == null || typeof takeover === "boolean") && (starter == null || STARTER.test(starter)) && typeof allow?.alerts === "boolean" && typeof allow?.live === "boolean";
+      && DEVICE.test(device ?? "") && (customer == null || (typeof customer === "string" && CUSTOMER.test(customer))) && (takeover == null || typeof takeover === "boolean") && (starter == null || STARTER.test(starter)) && typeof allow?.alerts === "boolean" && typeof allow?.live === "boolean" && favourites;
     if (!valid) return response.status(400).send("bad link");
 
     let existing = (await links().child(link).get()).val();
@@ -369,6 +420,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
         proUntil: check.expires ?? null,
         starter: starter ?? null,
         allow: { alerts: allow.alerts, live: allow.live },
+        favourites: favourites.folders.length ? favourites : null,
         clients: base?.clients ?? null,
         counters: base?.counters ?? null,
         pairing: base?.pairing ?? null,
@@ -381,7 +433,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     if (outcome === "denied") return response.status(404).send("not found");
     if (outcome === "busy") return response.status(503).send("try again");
     if (outcome === "other") return response.status(409).json({ error: "other_device" });
-    log.info?.(`aiLink put ${outcome} ${environment}`);
+    log.info?.(`aiLink put ${outcome} ${environment} proof=${emulated ? "emulated" : check.proof ?? "apple"} stops=${favourites.folders.reduce((total, folder) => total + folder.stops.length, 0)}`);
     return response.status(204).end();
   }
 
@@ -597,10 +649,13 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     return known(record, body.grant, at) ? { fail } : { unlinked: true };
   }
 
-  async function listFavourites(body, at) {
-    const record = (await links().child(body.link).get()).val();
-    return known(record, body.grant, at) ? { favourites: [] } : UNLINKED;
-  }
+  const listFavourites = (body, at) => readCharge(body.link, body.grant, at, (record) => {
+    const folders = (record.favourites?.folders ?? []).map((folder) => ({
+      name: folder.name,
+      stops: (folder.stops ?? []).map((stop) => ({ stop_code: stop.code, stop_name: stop.name, road: stop.road, services: stop.services ?? [], walk_minutes: stop.walk ?? null })),
+    }));
+    return { shared: folders.some((folder) => folder.stops.length > 0), folders };
+  });
 
   function tripEnd(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -787,7 +842,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     const out = await use(body.link, body.grant, at, (current) => {
       const info = located.stop;
       if (!current.allow?.alerts || !current.alertToken) return { out: { error: "alerts_off" } };
-      const minutesWalk = walk;
+      const minutesWalk = walk ?? shared(current, body.stop_code, body.service)?.walk;
       if (!minutesWalk) return { out: { error: "walk_needed" } };
       const rules = current.rules ?? {};
       if (Object.keys(rules).length >= MAX_RULES) return { out: { error: "too_many" } };
@@ -871,4 +926,4 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
   };
 }
 
-module.exports = { makeAILinkHandler, makeRevoke, sweep, dropIndex, markUsed, leavePush, charge, refund, signature, verified, alive, LINK_LIFETIME };
+module.exports = { makeAILinkHandler, makeRevoke, sweep, dropIndex, markUsed, leavePush, charge, refund, shared, favouritesFrom, signature, verified, alive, LINK_LIFETIME };

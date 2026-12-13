@@ -110,8 +110,8 @@ test("PUT creates a link and stores only the secret's hash", async () => {
   assert.equal(stored.starter, STARTER);
   assert.equal(stored.updatedAt, NOW);
   assert.deepEqual(stored.allow, { alerts: true, live: true });
-  assert.equal(stored.favourites, undefined);
-  assert.equal(stored.shared, undefined);
+  assert.equal(stored.favourites.folders[0].stops[0].walk, 5);
+  assert.equal(stored.favourites.folders[0].stops[1].walk, undefined);
   assert.ok(!JSON.stringify(context.data.links.data).includes(SECRET));
 });
 
@@ -142,7 +142,11 @@ test("PUT on an existing link needs the secret", async () => {
 });
 
 test("PUT validates the whole request", async () => {
+  const stop = (extra = {}) => ({ code: "09037", name: "A", road: "B", services: ["14"], ...extra });
+  const folder = (stops, name = "Home") => ({ name, stops });
   const cases = {
+    "folders not a list": { favourites: { folders: "x" } },
+    "favourites not an object": { favourites: "x" },
     "bad customer": { customer: "x".repeat(121) },
     "customer not a string": { customer: 7 },
     "customer with a newline": { customer: "a\nb" },
@@ -156,42 +160,38 @@ test("PUT validates the whole request", async () => {
     "bad environment": { environment: "beta" },
     "bad starter": { starter: "nope" },
     "no allow": { allow: { alerts: true } },
+    "13 folders": { favourites: { folders: Array.from({ length: 13 }, (_, i) => folder([], `F${i}`)) } },
+    "61 stops": { favourites: { folders: [folder(Array.from({ length: 31 }, () => stop())), folder(Array.from({ length: 30 }, () => stop()), "B"), folder([stop()], "C")] } },
+    "41 services": { favourites: { folders: [folder([stop({ services: Array.from({ length: 41 }, (_, i) => `S${i}`) })])] } },
+    "bad stop code": { favourites: { folders: [folder([stop({ code: "123" })])] } },
+    "bad service": { favourites: { folders: [folder([stop({ services: ["TOOLONG"] })])] } },
+    "long name": { favourites: { folders: [folder([stop({ name: "n".repeat(81) })])] } },
+    "blank road": { favourites: { folders: [folder([stop({ road: "   " })])] } },
+    "blank folder": { favourites: { folders: [folder([stop()], "  ")] } },
+    "walk 31": { favourites: { folders: [folder([stop({ walk: 31 })])] } },
+    "walk fraction": { favourites: { folders: [folder([stop({ walk: 2.5 })])] } },
   };
   for (const [name, extra] of Object.entries(cases)) {
     const context = setup();
     assert.equal((await context.call("PUT", putBody(extra))).statusCode, 400, name);
     assert.deepEqual(context.data.links.data, {}, name);
   }
+  const exact = setup();
+  const limit = { favourites: { folders: [folder(Array.from({ length: 30 }, () => stop({ services: Array.from({ length: 40 }, (_, i) => `S${i}`), walk: 30, name: " trimmed " }))), folder(Array.from({ length: 30 }, () => stop()), "B")] } };
+  assert.equal((await exact.call("PUT", putBody(limit))).statusCode, 204);
+  assert.equal(exact.record().favourites.folders[0].stops[0].name, "trimmed");
 });
 
-test("PUT accepts and ignores favourites and shared in any shape, and stores neither", async () => {
-  const shapes = [undefined, null, {}, "x", 7, [], { folders: "x" }, { folders: [{ name: "", stops: [{ code: "1" }] }] }, favourites];
-  for (const value of shapes) {
-    for (const key of ["favourites", "shared"]) {
-      const context = setup();
-      assert.equal((await context.call("PUT", putBody({ favourites: undefined, [key]: value }))).statusCode, 204, `${key} ${JSON.stringify(value)}`);
-      assert.equal(context.record().favourites, undefined);
-      assert.equal(context.record().shared, undefined);
-    }
+test("PUT needs no favourites at all", async () => {
+  for (const extra of [{ favourites: undefined }, { favourites: null }, { favourites: {} }, { favourites: { folders: [] } }, { favourites: { folders: [{ name: "Empty", stops: [] }] } }]) {
+    const context = setup();
+    assert.equal((await context.call("PUT", putBody(extra))).statusCode, 204, JSON.stringify(extra));
+    await context.internal({ op: "grant.created", link: LINK, grant: GRANT, client: "Claude" });
+    assert.equal(context.record().favourites?.folders?.some((folder) => folder.stops?.length) ?? false, false);
+    const listed = await context.tool("tool.list_favourites");
+    assert.equal(listed.shared, false);
+    assert.deepEqual(listed.folders.flatMap((folder) => folder.stops), []);
   }
-  const both = setup();
-  assert.equal((await both.call("PUT", putBody({ shared: favourites }))).statusCode, 204);
-});
-
-test("a stored record that still holds old favourites keeps working and loses them on the next PUT", async () => {
-  const context = await linked();
-  context.record().favourites = favourites;
-  assert.deepEqual((await context.tool("tool.find_stops", { query: "orchard" })).stops.map((stop) => stop.code), ["09037", "22222"]);
-  assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "09037", services: ["14"] }).then((result) => result.services.map((service) => service.service)), ["14"]);
-  assert.equal((await context.call("PUT", putBody())).statusCode, 204);
-  assert.equal(context.record().favourites, undefined);
-});
-
-test("the old tool.list_favourites answers an empty list and never an error for a linked grant", async () => {
-  const context = await linked();
-  assert.deepEqual(await context.tool("tool.list_favourites"), { favourites: [] });
-  assert.equal(context.record().counters ?? null, null);
-  assert.deepEqual(await context.tool("tool.list_favourites", { grant: "nobody-nobody-1234" }), { error: "unlinked" });
 });
 
 test("PUT without Pro stores nothing for a new link", async () => {
@@ -559,6 +559,17 @@ test("tools answer unlinked for unknown links, unknown grants and bad ids", asyn
   assert.deepEqual((await context.internal({ op: "tool.list_favourites", link: `link-${"z".repeat(36)}`, grant: GRANT })).payload, { error: "unlinked" });
   assert.deepEqual((await context.internal({ op: "tool.list_favourites", link: LINK, grant: "grant-9999-abcdef" })).payload, { error: "unlinked" });
   assert.deepEqual((await context.internal({ op: "tool.list_favourites", link: "bad", grant: GRANT })).payload, { error: "unlinked" });
+});
+
+test("list_favourites returns the shared folders", async () => {
+  const context = await linked();
+  assert.deepEqual(await context.tool("tool.list_favourites"), {
+    shared: true,
+    folders: [
+      { name: "Home", stops: [{ stop_code: "09037", stop_name: "Orchard Stn", road: "Orchard Blvd", services: ["14", "174"], walk_minutes: 5 }, { stop_code: "83139", stop_name: "Bedok Int", road: "Bedok Rd", services: ["8"], walk_minutes: null }] },
+      { name: "Work", stops: [{ stop_code: "01012", stop_name: "Hotel Grand", road: "Victoria St", services: ["7"], walk_minutes: null }] },
+    ],
+  });
 });
 
 test("get_arrivals reports minutes, ETAs, load and type for the stop's services", async () => {
@@ -1292,9 +1303,52 @@ test("plan_trip validates its input, charges the reads budget and needs a loaded
   assert.deepEqual(await trip({ from: here, to: here }), { error: "rate_limited" });
 });
 
-test("a leave reminder needs walk_minutes: nothing is taken from favourites or estimated", async () => {
+test("a leave reminder needs walk_minutes unless a favourite for that stop carries a walk", async () => {
   const context = await linked();
   const set = (extra) => context.tool("tool.set_leave_reminder", { stop_code: "09037", service: "14", days: ["mon"], from: "07:30", to: "08:00", walk_minutes: undefined, ...extra });
-  assert.deepEqual(await set(), { error: "walk_needed" });
-  assert.equal((await set({ walk_minutes: 7 })).id, "rule1");
+  assert.deepEqual(await set({ stop_code: "83139", service: "8" }), { error: "walk_needed" });
+  assert.deepEqual(await set({ stop_code: "01012", service: "7" }), { error: "walk_needed" });
+  assert.equal((await set({ stop_code: "83139", service: "8", walk_minutes: 7 })).id, "rule1");
+  assert.equal((await set()).summary, "Bus 14 at Orchard Stn, Mon 07:30-08:00, 5 min walk");
+  assert.equal(context.record().rules.rule2.walk, 5);
+  assert.equal((await set({ walk_minutes: 9 })).id, "rule3");
+  assert.equal(context.record().rules.rule3.walk, 9);
+});
+
+test("PUT reads the shared field as favourites when favourites is absent, and ignores a bad one", async () => {
+  const good = setup();
+  assert.equal((await good.call("PUT", putBody({ favourites: undefined, shared: favourites }))).statusCode, 204);
+  assert.equal(good.record().favourites.folders[0].stops[0].walk, 5);
+  for (const value of [true, "x", 7, [], { folders: "x" }, { folders: [{ name: "", stops: [{ code: "1" }] }] }]) {
+    const context = setup();
+    assert.equal((await context.call("PUT", putBody({ favourites: undefined, shared: value }))).statusCode, 204, JSON.stringify(value));
+    assert.equal(context.record().favourites ?? null, null);
+  }
+  const both = setup();
+  assert.equal((await both.call("PUT", putBody({ shared: { folders: [] } }))).statusCode, 204);
+  assert.equal(both.record().favourites.folders.length, 2);
+});
+
+test("a PUT that carries no favourites stores none, and the AI tools never depend on them", async () => {
+  const context = await linked();
+  assert.ok(context.record().favourites);
+  assert.equal((await context.call("PUT", putBody({ favourites: undefined }))).statusCode, 204);
+  assert.equal(context.record().favourites ?? null, null);
+  assert.deepEqual(await context.tool("tool.list_favourites"), { shared: false, folders: [] });
+  assert.equal((await context.tool("tool.get_arrivals", { stop_code: "01012", services: ["7"] })).stop_name, "Hotel Grand");
+  assert.equal((await context.tool("tool.plan_trip", { from: { stop_code: "09037" }, to: { stop_code: "22222" } })).options.length, 2);
+});
+
+test("the put log line carries the proof type and nothing identifying", async () => {
+  const lines = [];
+  const context = setup();
+  context.state.status = async (transaction, customer) => ({ owner: "o", expires: null, proof: customer ? "revenuecat" : "apple" });
+  const log = { info: (line) => lines.push(line), warn() {}, error() {} };
+  const { makeAILinkHandler } = require("../src/aiLink");
+  const handler = makeAILinkHandler({ links: () => context.data.links, pairings: () => context.data.pairings, starters: () => context.data.starters, ruleIndex: () => context.data.rules, proOwner: async () => "o", proStatus: (t, c) => context.state.status(t, c), fetchStop: async () => [], makeAPNs: () => ({}), revoke: async () => {}, secret: () => AI, now: () => NOW, log });
+  for (const extra of [{}, { customer: "$RCAnonymousID:abc", transaction: undefined }]) {
+    await handler({ method: "PUT", body: putBody(extra), headers: {} }, fakeResponse());
+  }
+  assert.deepEqual(lines, ["aiLink put created production proof=apple stops=3", "aiLink put replaced production proof=revenuecat stops=3"]);
+  assert.ok(lines.every((line) => !line.includes("RCAnonymousID") && !line.includes(LINK)));
 });
