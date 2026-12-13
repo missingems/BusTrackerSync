@@ -33,6 +33,7 @@ test("pushes the earliest bus with the one after it", () => {
     hasArrived: false,
     arrival: appleDate(now + 120_000),
     following: appleDate(now + 320_000),
+    third: appleDate(now + 900_000),
     load: "SEA",
     vehicle: "SD",
   });
@@ -589,4 +590,79 @@ test("a failed end push during an LTA outage is retried and then given up", asyn
   await pollRound(options);
   await pollRound(options);
   assert.deepEqual(ref.data, {});
+});
+
+const route = [[1.3000, 103.8400], [1.3000, 103.8436], [1.3000, 103.8472], [1.3000, 103.8508]];
+const located = (ms, lng, extra = {}) => bus(ms, { Latitude: "1.3000", Longitude: lng, ...extra });
+
+test("the content state carries the third bus encoded like the second, and omits it when there is none", () => {
+  const three = next(registration(), { NextBus: bus(now + 120_000), NextBus2: bus(now + 320_000), NextBus3: bus(now + 900_000) }, now).contentState;
+  assert.equal(three.third, appleDate(now + 900_000));
+  assert.equal(typeof three.third, typeof three.following);
+  assert.equal(three.third - three.following, (900_000 - 320_000) / 1000);
+  const two = next(registration(), { NextBus: bus(now + 120_000), NextBus2: bus(now + 320_000) }, now).contentState;
+  assert.equal("third" in two, false);
+  assert.equal("following" in two, true);
+  const one = next(registration(), { NextBus: bus(now + 120_000) }, now).contentState;
+  assert.equal("third" in one, false);
+  assert.equal("following" in one, false);
+});
+
+test("stopsAway comes from the chosen bus's reported position and the stored route, and is omitted when it cannot be computed", () => {
+  const withRoute = registration({ routeStops: route });
+  const service = (extra) => ({ NextBus: located(now + 75_000, "103.8490", extra), NextBus2: located(now + 400_000, "103.8418") });
+  const result = next(withRoute, service(), now);
+  assert.equal(result.contentState.stopsAway, 1);
+  assert.equal(Number.isInteger(result.contentState.stopsAway), true);
+  assert.equal(result.last.stopsAway, 1);
+
+  assert.equal("stopsAway" in next(registration(), service(), now).contentState, false);
+  assert.equal("stopsAway" in next(withRoute, { NextBus: bus(now + 75_000) }, now).contentState, false);
+  assert.equal("stopsAway" in next(withRoute, { NextBus: located(now + 75_000, "103.8350") }, now).contentState, false);
+  assert.equal("stopsAway" in next(withRoute, { NextBus: bus(now + 75_000, { Latitude: "0", Longitude: "0" }) }, now).contentState, false);
+  assert.equal("stopsAway" in next(withRoute, { NextBus: located(now + 3_000_000, "103.8490") }, now).contentState, false);
+  assert.equal(next(withRoute, { NextBus: located(now + 75_000, "103.8418") }, now).contentState.stopsAway, 3);
+});
+
+test("a change in the third bus or the stops away pushes an update", () => {
+  const base = { arrival: now + 300_000, following: now + 600_000, third: now + 900_000, stopsAway: 3, load: "SEA", vehicle: "SD" };
+  const reg = (last, extra = {}) => registration({ routeStops: route, last, lastPushAt: now - 20_000, ...extra });
+  const service = (third, lng = "103.8418") => ({ NextBus: located(now + 300_000, lng), NextBus2: bus(now + 600_000), ...(third ? { NextBus3: bus(third) } : {}) });
+  assert.equal(next(reg(base), service(now + 900_000), now).action, "none");
+  assert.equal(next(reg(base), service(now + 910_000), now).action, "none");
+  assert.equal(next(reg(base), service(now + 960_000), now).action, "update");
+  assert.equal(next(reg(base), service(null), now).action, "update");
+  assert.equal(next(reg({ ...base, third: null }), service(now + 900_000), now).action, "update");
+  assert.equal(next(reg(base), service(now + 900_000, "103.8454"), now).action, "update");
+  assert.equal(next(reg(base), service(now + 900_000, "103.8454"), now).urgent, false);
+  assert.equal(next(reg({ ...base, stopsAway: null }), service(now + 900_000), now).action, "update");
+  const old = { arrival: now + 300_000, following: now + 600_000, load: "SEA", vehicle: "SD" };
+  assert.equal(next(registration({ last: old, lastPushAt: now - 20_000 }), { NextBus: bus(now + 300_000), NextBus2: bus(now + 600_000) }, now).action, "none");
+});
+
+test("the pushed payload with every field stays far under the 4 KB Live Activity limit and decodes as plain JSON", () => {
+  const result = next(registration({ routeStops: route }), { NextBus: located(now + 75_000, "103.8490", { Load: "LSD", Type: "BD" }), NextBus2: bus(now + 400_000), NextBus3: bus(now + 900_000) }, now);
+  const payload = payloadFor(result, now);
+  const size = Buffer.byteLength(JSON.stringify(payload));
+  assert.ok(size < 400, `payload ${size} bytes`);
+  assert.deepEqual(Object.keys(payload.aps["content-state"]).sort(), ["arrival", "following", "hasArrived", "load", "since", "stopsAway", "third", "vehicle"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(payload)), payload);
+});
+
+test("a polled round stores the third bus and stops away and sends them", async () => {
+  const ref = memoryRef({ a: registration({ routeStops: route }) });
+  const pushes = [];
+  await pollRound({
+    ref,
+    accountKey: "k",
+    apns: { send: async (push) => { pushes.push(push); return { status: 200 }; } },
+    fetcher: async () => [{ ServiceNo: "15", NextBus: located(now + 75_000, "103.8490"), NextBus2: bus(now + 400_000), NextBus3: bus(now + 900_000) }],
+    now: () => now,
+    log: {},
+  });
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0].payload.aps["content-state"].stopsAway, 1);
+  assert.equal(pushes[0].payload.aps["content-state"].third, appleDate(now + 900_000));
+  assert.equal(ref.data.a.last.stopsAway, 1);
+  assert.equal(ref.data.a.last.third, now + 900_000);
 });

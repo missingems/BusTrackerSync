@@ -621,3 +621,13 @@ test("a service listed twice at the stop is judged on its soonest bus across bot
   const twin = stopArrivalAlert(reg, [services[1], services[1]], now);
   assert.equal(twin.stopAlerts.seen["13"][0].next, undefined);
 });
+
+test("routeStops is stored for a bus registration whether or not it has an alert token", () => {
+  const stops = [[1.3000012, 103.8400012], [1.3000012, 103.8508012]];
+  assert.deepEqual(alertFields({ routeStops: stops }).routeStops, [[1.3, 103.84], [1.3, 103.8508]]);
+  assert.equal(alertFields({ routeStops: stops }).alertToken, null);
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, routeStops: stops }).routeStops, [[1.3, 103.84], [1.3, 103.8508]]);
+  assert.equal(alertFields({ routeStops: [[1.3, 103.85]] }).routeStops, null);
+  assert.equal(alertFields({ routeStops: "nope" }).routeStops, null);
+  assert.equal(alertFields({}).routeStops, null);
+});

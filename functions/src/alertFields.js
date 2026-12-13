@@ -22,7 +22,7 @@ function alertFields(body) {
   const picked = token && Array.isArray(alertLeads) ? [...new Set(alertLeads.filter((lead) => Number.isInteger(lead) && lead >= 0 && lead <= MAX_ALERT_LEAD))].sort((a, b) => b - a).slice(0, MAX_ALERT_LEADS) : [];
   const walk = token && Number.isInteger(alertWalk) && alertWalk >= 1 && alertWalk <= MAX_ALERT_WALK ? alertWalk : null;
   const leave = walk && Number.isInteger(alertLeave) && alertLeave >= 1 && alertLeave <= MAX_ALERT_LEAD && picked.includes(alertLeave) ? alertLeave : null;
-  const stops = token ? parseRouteStops(routeStops) : null;
+  const stops = parseRouteStops(routeStops);
   return {
     alertToken: token,
     stopName: name,

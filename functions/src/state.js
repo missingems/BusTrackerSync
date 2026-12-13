@@ -89,10 +89,12 @@ function isNewBus({ previous, following, chosen, now }) {
   return previous < now - DEPARTED_AFTER && gap > ROLLOVER_APART;
 }
 
-function contentState({ arrival, following, load, vehicle, since, hasArrived }) {
+function contentState({ arrival, following, third, stopsAway: away, load, vehicle, since, hasArrived }) {
   const state = { since: appleDate(since), hasArrived };
   if (arrival != null) state.arrival = appleDate(arrival);
   if (following != null) state.following = appleDate(following);
+  if (third != null) state.third = appleDate(third);
+  if (Number.isInteger(away) && away >= 0) state.stopsAway = away;
   if (load) state.load = load;
   if (vehicle) state.vehicle = vehicle;
   return state;
@@ -166,7 +168,7 @@ function next(registration, service, now) {
     return polledNearArrival(registration, now) ? arrivedEnd(registration, now) : vanishedBus(registration, now);
   }
 
-  const [chosen, after] = list;
+  const [chosen, after, third] = list;
   const rolled = registration.tracked != null
     && isNewBus({ previous: registration.tracked, following: registration.trackedFollowing ?? null, chosen: chosen.time, now });
   const served = (registration.served ?? 0) + (rolled ? 1 : 0);
@@ -195,6 +197,7 @@ function next(registration, service, now) {
       contentState: contentState({
         arrival: chosen.time,
         following: after?.time ?? null,
+        third: third?.time ?? null,
         load: chosen.bus.Load || null,
         vehicle: chosen.bus.Type || null,
         since: Math.min(since, chosen.time),
@@ -203,15 +206,22 @@ function next(registration, service, now) {
       dismissalDate: now + LINGERING,
     };
   }
+  const away = registration.routeStops
+    ? stopsAway(coordinate(chosen.bus.Latitude, chosen.bus.Longitude), registration.routeStops, { etaSeconds: Math.max(0, (chosen.time - now) / 1000) })
+    : null;
   const snapshot = {
     arrival: chosen.time,
     following: after?.time ?? null,
+    third: third?.time ?? null,
+    stopsAway: away,
     load: chosen.bus.Load || null,
     vehicle: chosen.bus.Type || null,
   };
   const last = registration.last && registration.last.blank !== true ? {
     arrival: registration.last.arrival,
     following: registration.last.following ?? null,
+    third: registration.last.third ?? null,
+    stopsAway: registration.last.stopsAway ?? null,
     load: registration.last.load ?? null,
     vehicle: registration.last.vehicle ?? null,
   } : null;
@@ -219,6 +229,9 @@ function next(registration, service, now) {
     || Math.abs(last.arrival - snapshot.arrival) >= SHIFT_THRESHOLD
     || (last.following === null) !== (snapshot.following === null)
     || (snapshot.following !== null && Math.abs(last.following - snapshot.following) >= 30_000)
+    || (last.third === null) !== (snapshot.third === null)
+    || (snapshot.third !== null && Math.abs(last.third - snapshot.third) >= 30_000)
+    || last.stopsAway !== snapshot.stopsAway
     || last.load !== snapshot.load
     || last.vehicle !== snapshot.vehicle;
   const due = now - (registration.lastPushAt ?? 0) >= REPUSH_EVERY;
