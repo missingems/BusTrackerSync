@@ -49,8 +49,11 @@ const ALERT_TIMEOUT = 5000;
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
 const SINGAPORE = 8 * HOUR;
-const LIMITS = { reads: 60, nobus: 12, alert: 8, live: 6, rules: 20 };
-const HOURLY = ["reads", "nobus"];
+const LIMITS = { reads: 60, nobus: 12, alert: 8, live: 6, rules: 20, approve: 10 };
+const HOURLY = ["reads", "nobus", "approve"];
+const PEEK_IP = 30;
+const PEEK_REQUEST = 20;
+const PEEK_KEY = "peek:";
 const MAX_FIND = 10;
 const MAX_QUERY = 60;
 const LOADS = { SEA: "seats", SDA: "standing", LSD: "full" };
@@ -471,11 +474,49 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     return { code: `${code.slice(0, 4)}-${code.slice(4)}`, expires: at + PAIR_WINDOW };
   }
 
+  async function peek(request, body, response, at) {
+    const forwarded = String(request.headers?.["x-forwarded-for"] ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+    const address = forwarded.at(-1) ?? request.ip ?? "unknown";
+    const key = `${PEEK_KEY}${sha(`${secret() ?? ""}|${address}`).slice(0, 32)}`;
+    const bucket = Math.floor(at / 60_000);
+    let allowed = false;
+    await pairings().child(key).transaction((current) => {
+      allowed = false;
+      const used = current?.b === bucket ? current.n : 0;
+      if (used >= PEEK_IP) return current === null ? null : { ...current, createdAt: at };
+      allowed = true;
+      return { b: bucket, n: used + 1, createdAt: at };
+    });
+    if (!allowed) return response.status(429).send("slow down");
+    const id = body.request;
+    if (!REQUEST.test(id ?? "")) return response.status(404).send("not found");
+    let shown = null;
+    let limited = false;
+    await pairings().child(id).transaction((entry) => {
+      shown = null;
+      limited = false;
+      if (entry === null) return null;
+      if (entry.state !== "pending" || at - entry.createdAt >= PAIR_WINDOW) return undefined;
+      const window = Math.floor(at / PAIR_WINDOW);
+      const used = entry.peeks?.w === window ? entry.peeks.n : 0;
+      if (used >= PEEK_REQUEST) {
+        limited = true;
+        return undefined;
+      }
+      shown = entry;
+      return { ...entry, peeks: { w: window, n: used + 1 } };
+    });
+    if (limited) return response.status(429).send("slow down");
+    if (!shown) return response.status(404).send("not found");
+    return response.json({ client: shown.client, host: shown.host ?? null, age: Math.floor((at - shown.createdAt) / 1000) });
+  }
+
   async function app(request, response) {
     const at = now();
     if (request.method === "PUT") return put(request.body ?? {}, response, at);
     if (request.method !== "POST" && request.method !== "DELETE") return response.status(405).end();
     const body = request.body ?? {};
+    if (request.method === "POST" && body.action === "peek") return peek(request, body, response, at);
     const found = await authed(body, at);
     if (found.bad) return response.status(400).send("bad request");
     if (found.missing) return response.status(404).send("not found");
@@ -498,10 +539,18 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
         await pairings().child(pending).transaction((entry) => (entry === null ? null : entry.state === "pending" ? { ...entry, state: "denied" } : undefined));
         return response.status(204).end();
       }
-      if (!(found.record.pairing?.expires > at)) return response.status(409).send("not pairing");
       const waiting = (await pairings().child(pending).get()).val();
       if (waiting?.state !== "pending" || at - waiting.createdAt >= PAIR_WINDOW) return response.status(404).send("not found");
-      if (!(await closeWindow(link, at))) return response.status(409).send("not pairing");
+      const windowOpen = found.record.pairing?.expires > at;
+      if (!windowOpen && !(DEVICE.test(body.device ?? "") && found.record.device && same(body.device, found.record.device))) return response.status(409).json({ error: "other_device" });
+      let allowed = false;
+      await mutate(link, (current) => {
+        const counters = alive(current, at) ? charge(current.counters, "approve", at) : null;
+        allowed = Boolean(counters);
+        return counters ? { out: true, record: { ...current, counters } } : { out: null };
+      });
+      if (!allowed) return response.status(429).send("slow down");
+      if (windowOpen) await closeWindow(link, at);
       let outcome = 404;
       await pairings().child(pending).transaction((entry) => {
         outcome = 404;

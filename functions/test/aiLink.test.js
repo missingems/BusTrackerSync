@@ -279,19 +279,71 @@ test("pair opens a 10 minute window with a hashed single-use code", async () => 
   assert.deepEqual((await context.internal({ op: "pairing.redeem", request: REQUEST, code: second.payload.code })).payload, { link: LINK });
 });
 
-test("approve needs an open window and a pending request", async () => {
+test("an older build can still pair first, then approve from any device", async () => {
   const context = await linked();
   await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude" });
-  const approve = (request = REQUEST) => context.call("POST", { link: LINK, secret: SECRET, action: "approve", request });
+  const approve = (request = REQUEST, extra = {}) => context.call("POST", { link: LINK, secret: SECRET, action: "approve", request, ...extra });
   assert.equal((await approve()).statusCode, 409);
   await context.call("POST", { link: LINK, secret: SECRET, action: "pair" });
   assert.equal((await approve(`other-${"z".repeat(20)}`)).statusCode, 404);
   assert.equal((await approve("bad")).statusCode, 400);
   assert.equal((await approve()).statusCode, 204);
+  assert.equal(context.record().pairing, null);
   assert.deepEqual((await context.internal({ op: "pairing.status", request: REQUEST })).payload, { state: "approved", link: LINK });
   assert.deepEqual((await context.internal({ op: "pairing.status", request: REQUEST })).payload, { state: "expired" });
+});
+
+test("approve works on its own for the owner device: no window, one approval, 10 minute request life", async () => {
+  const context = await linked();
+  await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude", host: "claude.ai" });
+  const approve = (request = REQUEST, extra = { device: DEVICE }) => context.call("POST", { link: LINK, secret: SECRET, action: "approve", request, ...extra });
+  assert.equal((await approve(REQUEST, {})).statusCode, 409);
+  assert.deepEqual((await approve(REQUEST, { device: "other-device-abcdefgh" })).payload, { error: "other_device" });
+  assert.equal((await approve("bad")).statusCode, 400);
+  assert.equal((await approve(`other-${"z".repeat(20)}`)).statusCode, 404);
+  assert.equal((await context.call("POST", { link: LINK, secret: `wrong-${"y".repeat(40)}`, action: "approve", request: REQUEST, device: DEVICE })).statusCode, 404);
+  assert.deepEqual((await context.internal({ op: "pairing.status", request: REQUEST })).payload, { state: "pending" });
+  assert.equal((await approve()).statusCode, 204);
+  assert.equal((await approve()).statusCode, 404);
+  assert.deepEqual((await context.internal({ op: "pairing.status", request: REQUEST })).payload, { state: "approved", link: LINK });
+  assert.equal((await context.internal({ op: "pairing.redeem", request: REQUEST, code: "ABCD2345" })).payload.link, undefined);
+});
+
+test("an expired, denied or replayed request cannot be approved, and another link cannot take it", async () => {
+  const context = await linked();
+  const other = `link-${"b".repeat(36)}`;
+  const otherSecret = `secret-${"z".repeat(40)}`;
+  assert.equal((await context.call("PUT", putBody({ link: other, secret: otherSecret, device: "device-0002-abcdefgh" }))).statusCode, 204);
+  const approve = (link, secret, device, request = REQUEST) => context.call("POST", { link, secret, action: "approve", request, device });
+  await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude" });
+  assert.equal((await approve(LINK, SECRET, DEVICE)).statusCode, 204);
+  assert.equal((await approve(other, otherSecret, "device-0002-abcdefgh")).statusCode, 404);
+  assert.deepEqual((await context.internal({ op: "pairing.status", request: REQUEST })).payload, { state: "approved", link: LINK });
+
+  const second = `second-${"r".repeat(20)}`;
+  await context.internal({ op: "pairing.create", request: second, client: "Claude" });
   context.clock.at += 600_001;
-  assert.equal((await approve()).statusCode, 409);
+  assert.equal((await approve(LINK, SECRET, DEVICE, second)).statusCode, 404);
+
+  const third = `third-${"t".repeat(20)}`;
+  await context.internal({ op: "pairing.create", request: third, client: "Claude" });
+  await context.call("POST", { link: LINK, secret: SECRET, action: "deny", request: third });
+  assert.equal((await approve(LINK, SECRET, DEVICE, third)).statusCode, 404);
+});
+
+test("a link can approve at most 10 requests an hour", async () => {
+  const context = await linked();
+  const id = (i) => `req-${String(i).padStart(2, "0")}-${"x".repeat(20)}`;
+  for (let i = 0; i < 11; i += 1) await context.internal({ op: "pairing.create", request: id(i), client: "Claude" });
+  const approve = (i) => context.call("POST", { link: LINK, secret: SECRET, action: "approve", request: id(i), device: DEVICE });
+  for (let i = 0; i < 10; i += 1) assert.equal((await approve(i)).statusCode, 204, `approval ${i}`);
+  assert.equal((await approve(10)).statusCode, 429);
+  assert.deepEqual((await context.internal({ op: "pairing.status", request: id(10) })).payload, { state: "pending" });
+  context.clock.at += 3_600_000 - 1_000;
+  assert.equal((await approve(10)).statusCode, 404);
+  context.clock.at = NOW + 3_600_000;
+  await context.internal({ op: "pairing.create", request: id(10), client: "Claude" });
+  assert.equal((await approve(10)).statusCode, 204);
 });
 
 test("approve refuses an expired or already decided request", async () => {
@@ -1351,4 +1403,68 @@ test("the put log line carries the proof type and nothing identifying", async ()
   }
   assert.deepEqual(lines, ["aiLink put created production proof=apple stops=3", "aiLink put replaced production proof=revenuecat stops=3"]);
   assert.ok(lines.every((line) => !line.includes("RCAnonymousID") && !line.includes(LINK)));
+});
+
+test("peek shows the assistant's name from the request id alone, and nothing else", async () => {
+  const context = setup();
+  await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude", host: "claude.ai" });
+  context.clock.at += 7_000;
+  const asked = async (request, headers) => { const out = fakeResponse(); await context.handler({ method: "POST", body: { action: "peek", request }, headers: headers ?? {} }, out); return out; };
+  assert.deepEqual((await asked(REQUEST)).payload, { client: "Claude", host: "claude.ai", age: 7 });
+  assert.deepEqual((await asked(REQUEST)).payload, { client: "Claude", host: "claude.ai", age: 7 });
+  assert.equal(context.data.pairings.data[REQUEST].state, "pending");
+  assert.equal(context.data.pairings.data[REQUEST].link, undefined);
+});
+
+test("peek answers the same 404 for unknown, malformed, approved, denied and expired requests", async () => {
+  const context = await linked();
+  const asked = async (request) => { const out = fakeResponse(); await context.handler({ method: "POST", body: { action: "peek", request }, headers: { "x-forwarded-for": "9.9.9.9" } }, out); return out; };
+  const second = `second-${"r".repeat(20)}`;
+  const third = `third-${"t".repeat(20)}`;
+  const fourth = `fourth-${"u".repeat(20)}`;
+  for (const id of [REQUEST, second, third, fourth]) await context.internal({ op: "pairing.create", request: id, client: "Claude" });
+  await context.call("POST", { link: LINK, secret: SECRET, action: "approve", request: REQUEST, device: DEVICE });
+  await context.call("POST", { link: LINK, secret: SECRET, action: "deny", request: second });
+  const outcomes = [];
+  for (const id of [REQUEST, second, `nope-${"n".repeat(24)}`, "bad", undefined, 5, "x".repeat(200)]) {
+    const out = await asked(id);
+    outcomes.push([out.statusCode, out.payload]);
+  }
+  assert.deepEqual(outcomes, Array(7).fill([404, "not found"]));
+  assert.equal((await asked(third)).statusCode, 200);
+  context.clock.at += 600_001;
+  const old = await asked(fourth);
+  assert.deepEqual([old.statusCode, old.payload], [404, "not found"]);
+  assert.deepEqual(context.data.pairings.data[REQUEST].state, "approved");
+});
+
+test("peek is limited to 30 a minute per address and 20 per request, and keys no record for random ids", async () => {
+  const context = setup();
+  await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude" });
+  const asked = async (request, address) => { const out = fakeResponse(); await context.handler({ method: "POST", body: { action: "peek", request }, headers: { "x-forwarded-for": `1.2.3.4, ${address}` } }, out); return out.statusCode; };
+  for (let i = 0; i < 20; i += 1) assert.equal(await asked(REQUEST, "8.8.8.8"), 200, `peek ${i}`);
+  assert.equal(await asked(REQUEST, "8.8.8.8"), 429);
+  assert.equal(await asked(REQUEST, "8.8.4.4"), 429);
+  for (let i = 0; i < 9; i += 1) assert.equal(await asked(`nope-${String(i).padStart(2, "0")}${"n".repeat(20)}`, "8.8.8.8"), 404, `random ${i}`);
+  assert.equal(await asked(`nope-${"n".repeat(24)}`, "8.8.8.8"), 429);
+  assert.equal(await asked(`nope-${"n".repeat(24)}`, "7.7.7.7"), 404);
+  const keys = Object.keys(context.data.pairings.data).filter((key) => key !== REQUEST);
+  assert.equal(keys.length, 3);
+  assert.ok(keys.every((key) => key.startsWith("peek:") && !key.includes("8.8")));
+  context.clock.at += 60_000;
+  assert.equal(await asked(`nope-${"n".repeat(24)}`, "8.8.8.8"), 404);
+  assert.equal(await asked(REQUEST, "8.8.8.8"), 429);
+  context.clock.at += 600_000;
+  assert.equal(await asked(REQUEST, "5.5.5.5"), 404);
+});
+
+test("the sweep removes idle peek counters", async () => {
+  const context = setup();
+  await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude" });
+  const out = fakeResponse();
+  await context.handler({ method: "POST", body: { action: "peek", request: REQUEST }, headers: { "x-forwarded-for": "8.8.8.8" } }, out);
+  assert.equal(Object.keys(context.data.pairings.data).filter((key) => key.startsWith("peek:")).length, 1);
+  context.clock.at += 16 * 60_000;
+  await sweep({ links: () => context.data.links, pairings: () => context.data.pairings, ruleIndex: () => context.data.rules, revoke: async () => {}, now: () => context.clock.at, log: { warn() {} } });
+  assert.deepEqual(Object.keys(context.data.pairings.data), []);
 });
