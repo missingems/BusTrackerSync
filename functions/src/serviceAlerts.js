@@ -7,6 +7,7 @@ const APP_LINES = ["NSL", "EWL", "NEL", "CCL", "DTL", "TEL", "BPL", "SKL", "PGL"
 const ALIASES = { STL: "SKL", SLRT: "SKL", PTL: "PGL", PLRT: "PGL", CEL: "CCL", CGL: "EWL" };
 const TOKEN = /^[0-9a-f]{64,160}$/;
 const SEND_CONCURRENCY = 16;
+const SEND_TIMEOUT = 5000;
 const MAX_PER_LINE = 5000;
 const CLEAR_RUNS = 2;
 const PROVIDER_TOKEN_REASONS = ["InvalidProviderToken", "ExpiredProviderToken"];
@@ -380,7 +381,7 @@ async function fetchServiceAlerts(accountKey) {
   return response.json();
 }
 
-async function tick({ fetchAlerts, stateRef, subscribersRef, apns, now = () => Date.now(), log = console, limit = MAX_PER_LINE }) {
+async function tick({ fetchAlerts, stateRef, subscribersRef, apns, now = () => Date.now(), log = console, limit = MAX_PER_LINE, sendTimeout = SEND_TIMEOUT }) {
   let body;
   try {
     body = await fetchAlerts();
@@ -417,6 +418,7 @@ async function tick({ fetchAlerts, stateRef, subscribersRef, apns, now = () => D
         headers: send.headers,
         id: send.id,
         watch: subscriber.watch,
+        timeout: sendTimeout,
       });
     } catch (error) {
       responses[index] = { status: 0, reason: error.message };

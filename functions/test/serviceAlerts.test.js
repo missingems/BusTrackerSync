@@ -1038,3 +1038,41 @@ test("service alert pushes are mutable and carry the line code at the top level"
   assert.equal(normalPayload("NEL").line, "NEL");
   assert.ok(Buffer.byteLength(JSON.stringify(down)) < 1000);
 });
+
+test("every service alert send carries the 5 s per-request timeout", async () => {
+  const h = harness({ subscribers: { [idA]: subscriber(TOKEN_A, ["NEL"]), [idB]: { ...subscriber(TOKEN_B, ["NEL"]), watch: true } } });
+  await h.run(alerts(nel()));
+  assert.equal(h.calls.length, 2);
+  assert.deepEqual(h.calls.map((push) => push.timeout), [5000, 5000]);
+});
+
+test("a hung APNs stream cannot hold a service alert run past its send timeout", async (t) => {
+  t.mock.method(http2, "connect", () => {
+    const session = new EventEmitter();
+    session.closed = false;
+    session.destroyed = false;
+    session.close = () => { session.closed = true; };
+    session.request = () => {
+      const request = new EventEmitter();
+      request.setEncoding = () => {};
+      request.setTimeout = (ms, callback) => { setTimeout(callback, ms).unref(); };
+      request.close = () => {};
+      request.end = () => {};
+      return request;
+    };
+    return session;
+  });
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256", privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+  const apns = new APNs({ key: privateKey, keyId: "KEYHUNG", teamId: "TEAMHUNG", topic: "sg.com.example.App.push-type.liveactivity" });
+  const h = harness({ subscribers: { [idA]: subscriber(TOKEN_A, ["NEL"]) } });
+  const started = Date.now();
+  const result = await tick({
+    fetchAlerts: async () => alerts(nel()),
+    stateRef: h.stateRef, subscribersRef: h.subscribersRef, apns, now: () => SGT_NOON, log: silent, sendTimeout: 30,
+  });
+  apns.close();
+  assert.ok(Date.now() - started < 1000);
+  assert.deepEqual(result.failures, { timeout: 1 });
+  assert.equal(result.removed, 0);
+  assert.ok(h.subscribersRef.data[idA]);
+});
