@@ -130,6 +130,7 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
   const now = Date.now();
   const createdAt = existing?.createdAt ?? now;
   const stopFields = stop ? stopAlertFields(request.body) : null;
+  const busFields = stop ? null : alertFields(request.body);
   const resetStopAlerts = stop && existing && (existing.alertWindow ?? null) !== (stopFields.alertWindow ?? null);
   await ref.update(stop ? {
     kind: "stop",
@@ -147,9 +148,9 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
     service,
     stopCode,
     environment,
-    tracked: existing?.last && existing.token === token ? existing.tracked : Math.round(tracked * 1000),
+    tracked: existing?.last && existing.token === token && (existing.visit ?? null) === busFields.visit ? existing.tracked : Math.round(tracked * 1000),
     since: Math.round(since * 1000),
-    ...alertFields(request.body),
+    ...busFields,
     createdAt,
     updatedAt: now,
     replaced: null,

@@ -15,7 +15,7 @@ function cleanStopName(stopName) {
 }
 
 function alertFields(body) {
-  const { alertToken, stopName, alertLimit, alertSoon, alertLeads, alertNext, alertLeave, alertWalk, alertStops, routeStops } = body ?? {};
+  const { alertToken, stopName, alertLimit, alertSoon, alertLeads, alertNext, alertLeave, alertWalk, alertStops, routeStops, visit } = body ?? {};
   const token = typeof alertToken === "string" && ALERT_TOKEN.test(alertToken) ? alertToken : null;
   const name = cleanStopName(stopName);
   const limit = token && Number.isInteger(alertLimit) && alertLimit >= 1 && alertLimit <= MAX_ALERT_LIMIT ? alertLimit : null;
@@ -34,6 +34,7 @@ function alertFields(body) {
     alertWalk: leave ? walk : null,
     alertStops: token && alertStops === true ? true : null,
     routeStops: stops,
+    visit: visit === 1 || visit === 2 ? visit : null,
   };
 }
 

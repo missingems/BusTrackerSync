@@ -50,9 +50,15 @@ function appleDate(ms) {
   return ms == null ? null : ms / 1000 - REFERENCE_EPOCH;
 }
 
-function arrivals(service) {
+function visitOf(bus) {
+  const visit = Number.parseInt(bus?.VisitNumber, 10);
+  return Number.isInteger(visit) && visit >= 1 ? visit : 1;
+}
+
+function arrivals(service, visit = null) {
   return [service?.NextBus, service?.NextBus2, service?.NextBus3]
     .filter((bus) => bus && bus.EstimatedArrival)
+    .filter((bus) => visit == null || visitOf(bus) === visit)
     .map((bus) => ({ bus, time: Date.parse(bus.EstimatedArrival) }))
     .filter(({ time }) => Number.isFinite(time))
     .sort((a, b) => a.time - b.time);
@@ -163,7 +169,7 @@ function next(registration, service, now) {
     };
   }
 
-  const list = arrivals(service).filter(({ time }) => time >= now - DEPARTED_AFTER);
+  const list = arrivals(service, registration.visit ?? null).filter(({ time }) => time >= now - DEPARTED_AFTER);
   if (list.length === 0) {
     return polledNearArrival(registration, now) ? arrivedEnd(registration, now) : vanishedBus(registration, now);
   }
@@ -281,7 +287,7 @@ function arrivalAlert(registration, service, now) {
   if (!registration.alertToken) return { alerts: kept, fire: null, changed: false };
 
   const leads = alertLeadsFor(registration);
-  const list = arrivals(service).filter(({ time }) => time >= now - DEPARTED_AFTER);
+  const list = arrivals(service, registration.visit ?? null).filter(({ time }) => time >= now - DEPARTED_AFTER);
   const before = kept ?? { count: 0, follow: null };
   let follow = before.follow ?? null;
   let pending = Array.isArray(before.pending) ? before.pending.filter((lead) => leads.includes(lead)) : [];
