@@ -18,7 +18,8 @@ async function fetchStop(stopCode, accountKey) {
   });
   if (!response.ok) throw new Error(`LTA ${response.status} for ${stopCode}`);
   const body = await response.json();
-  return body.Services ?? [];
+  if (!Array.isArray(body?.Services)) throw new Error(`LTA answer without Services for ${stopCode}`);
+  return body.Services;
 }
 
 async function inPool(items, size, work) {

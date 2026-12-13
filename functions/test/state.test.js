@@ -4,7 +4,7 @@ const { next, isNewBus, appleDate, staleDate, FAR_POLL, mergedService } = requir
 const crypto = require("node:crypto");
 const { APNs, payloadFor, isGone } = require("../src/apns");
 const { memoryRef } = require("./support/memory-ref");
-const { pollRound, pollFor } = require("../src/poller");
+const { pollRound, pollFor, fetchStop } = require("../src/poller");
 
 const now = Date.parse("2026-11-02T08:00:00Z");
 const iso = (ms) => new Date(ms).toISOString().replace("Z", "+00:00");
@@ -97,9 +97,78 @@ test("a due bus whose estimate slips by a minute is still shown", () => {
   assert.equal(next(registration({ tracked: now + 10_000 }), { NextBus: bus(now + 70_000) }, now).tracked, now + 70_000);
 });
 
-test("ends as arrived when the service disappears near arrival, waits otherwise", () => {
-  assert.equal(next(registration({ tracked: now + 30_000 }), undefined, now).action, "end");
-  assert.equal(next(registration(), undefined, now).action, "none");
+const polled = { arrival: now + 30_000, following: now + 600_000, load: "SDA", vehicle: "DD" };
+
+test("a bus that vanishes after a polled ETA within 60 s ends as arrived, from polled data only", () => {
+  const result = next(registration({ tracked: now + 30_000, last: polled, lastPushAt: now - 10_000 }), undefined, now);
+  assert.equal(result.action, "end");
+  assert.deepEqual(result.contentState, { since: appleDate(now - 60_000), hasArrived: true, arrival: appleDate(now + 30_000), load: "SDA", vehicle: "DD" });
+  assert.equal(next(registration({ tracked: now + 59_000, last: polled }), undefined, now).action, "end");
+  assert.equal(next(registration({ tracked: now - 5_000, last: polled }), undefined, now).contentState.hasArrived, true);
+});
+
+test("a bus that vanishes while its last polled ETA was 60 s or more away is not claimed as arrived", () => {
+  const result = next(registration({ tracked: now + 60_000, last: { ...polled, arrival: now + 60_000 }, lastPushAt: now - 10_000 }), undefined, now);
+  assert.equal(result.action, "update");
+  assert.equal(result.urgent, true);
+  assert.deepEqual(result.contentState, { since: appleDate(now - 60_000), hasArrived: false });
+  assert.deepEqual(result.last, { blank: true });
+  assert.equal(result.tracked, now + 60_000);
+  assert.equal(result.nextPollAt, undefined);
+  assert.equal(payloadFor(result, now).aps["stale-date"], now / 1000 + 180);
+});
+
+test("a tracked time that never came from a poll cannot claim arrival, so it blanks the activity instead", () => {
+  const result = next(registration({ tracked: now + 10_000 }), undefined, now);
+  assert.equal(result.action, "update");
+  assert.deepEqual(result.contentState, { since: appleDate(now - 60_000), hasArrived: false });
+});
+
+test("a vanished bus is blanked once and then left alone until a bus is listed again", () => {
+  const blanked = registration({ last: { blank: true }, lastPushAt: now - 5_000 });
+  assert.equal(next(blanked, undefined, now).action, "none");
+  assert.equal(next(blanked, { NextBus: bus(now + 400_000) }, now).action, "update");
+  const back = next(blanked, { NextBus: bus(now + 400_000) }, now);
+  assert.equal(back.urgent, true);
+  assert.equal(back.contentState.arrival, appleDate(now + 400_000));
+  assert.equal(next(blanked, { NextBus: { EstimatedArrival: "" } }, now).action, "none");
+});
+
+test("a start request with no bus is still refused, not blanked", () => {
+  assert.equal(next({ tracked: now + 600_000, since: now, createdAt: now }, undefined, now).action, "none");
+});
+
+test("an LTA answer without Services is a failed fetch", async () => {
+  const original = global.fetch;
+  try {
+    global.fetch = async () => ({ ok: true, json: async () => ({ "odata.metadata": "x" }) });
+    await assert.rejects(fetchStop("83139", "k"), /without Services/);
+    global.fetch = async () => ({ ok: true, json: async () => ({ Services: [] }) });
+    assert.deepEqual(await fetchStop("83139", "k"), []);
+  } finally {
+    global.fetch = original;
+  }
+  const ref = memoryRef({ a: registration({ tracked: now + 10_000, last: polled }) });
+  const stats = await pollRound({ ref, accountKey: "k", apns: { send: async () => assert.fail() }, fetcher: async () => { throw new Error("LTA answer without Services for 83139"); }, now: () => now, log: {} });
+  assert.equal(stats.ltaErrors, 1);
+  assert.ok(ref.data.a);
+});
+
+test("a vanished bus is blanked on the first successful poll, then not repeated", async () => {
+  const ref = memoryRef({ a: registration({ tracked: now + 600_000, last: { arrival: now + 600_000, following: null, load: "SEA", vehicle: "SD" }, lastPushAt: now - 20_000 }) });
+  const pushes = [];
+  const options = { ref, accountKey: "k", apns: { send: async (push) => { pushes.push(push); return { status: 200 }; } }, fetcher: async () => [{ ServiceNo: "16", NextBus: bus(now + 100_000) }], now: () => now, log: {} };
+  await pollRound(options);
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0].priority, 10);
+  assert.deepEqual(pushes[0].payload.aps["content-state"], { since: appleDate(now - 60_000), hasArrived: false });
+  assert.deepEqual(ref.data.a.last, { blank: true });
+  assert.equal(ref.data.a.lastPushAt, now);
+  await pollRound({ ...options, now: () => now + 20_000 });
+  assert.equal(pushes.length, 1);
+  await pollRound({ ...options, now: () => now + 40_000, fetcher: async () => [{ ServiceNo: "15", NextBus: bus(now + 400_000) }] });
+  assert.equal(pushes.length, 2);
+  assert.equal(pushes[1].payload.aps["content-state"].arrival, appleDate(now + 400_000));
 });
 
 test("a Live Activity ends after 30 minutes", () => {
@@ -183,7 +252,7 @@ test("a re-registration with a new token mid-round is kept", async () => {
 });
 
 test("a failed end push is retried, then given up", async () => {
-  const ref = memoryRef({ a: registration({ tracked: now + 10_000 }) });
+  const ref = memoryRef({ a: registration({ tracked: now + 10_000, last: { arrival: now + 10_000, following: null, load: "SEA", vehicle: "SD" } }) });
   const options = { ref, accountKey: "k", apns: { send: async () => ({ status: 503, reason: "ServiceUnavailable" }) }, fetcher: async () => [], now: () => now, log: {} };
   await pollRound(options);
   assert.equal(ref.data.a.endAttempts, 1);

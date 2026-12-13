@@ -98,13 +98,32 @@ function contentState({ arrival, following, load, vehicle, since, hasArrived }) 
   return state;
 }
 
+function polledNearArrival(registration, now) {
+  const polled = registration.last != null && registration.last.blank !== true;
+  return polled && registration.tracked - now < ARRIVED_WINDOW;
+}
+
 function arrivedEnd(registration, now) {
   const last = registration.last ?? {};
   return {
     action: "end",
     tracked: registration.tracked,
-    contentState: contentState({ ...last, arrival: registration.tracked, since: registration.since, hasArrived: true }),
+    contentState: contentState({ load: last.load, vehicle: last.vehicle, arrival: registration.tracked, since: registration.since, hasArrived: true }),
     dismissalDate: now + LINGERING,
+  };
+}
+
+function vanishedBus(registration, now) {
+  if (registration.token == null || registration.last?.blank === true) return { action: "none" };
+  return {
+    action: "update",
+    urgent: true,
+    tracked: registration.tracked,
+    following: null,
+    served: registration.served ?? 0,
+    last: { blank: true },
+    contentState: contentState({ since: registration.since, hasArrived: false }),
+    staleDate: staleDate(now),
   };
 }
 
@@ -144,7 +163,7 @@ function next(registration, service, now) {
 
   const list = arrivals(service).filter(({ time }) => time >= now - DEPARTED_AFTER);
   if (list.length === 0) {
-    return tracked < now + ARRIVED_WINDOW ? arrivedEnd(registration, now) : { action: "none" };
+    return polledNearArrival(registration, now) ? arrivedEnd(registration, now) : vanishedBus(registration, now);
   }
 
   const [chosen, after] = list;
@@ -190,12 +209,12 @@ function next(registration, service, now) {
     load: chosen.bus.Load || null,
     vehicle: chosen.bus.Type || null,
   };
-  const last = registration.last && {
+  const last = registration.last && registration.last.blank !== true ? {
     arrival: registration.last.arrival,
     following: registration.last.following ?? null,
     load: registration.last.load ?? null,
     vehicle: registration.last.vehicle ?? null,
-  };
+  } : null;
   const changed = !last
     || Math.abs(last.arrival - snapshot.arrival) >= SHIFT_THRESHOLD
     || (last.following === null) !== (snapshot.following === null)
