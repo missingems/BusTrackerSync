@@ -323,7 +323,7 @@ test("stopArrivalPayload body is one or two plain sentences from polled times on
 
   assert.equal(body([entry("190", -10_000)]), "Bus 190 is arriving now.");
   assert.equal(body([entry("190", 180_000)]), "Bus 190 arrives in 3 min.");
-  assert.equal(body([entry("190", 20_000)]), "Bus 190 arrives in 1 min.");
+  assert.equal(body([entry("190", 20_000)]), "Bus 190 is arriving now.");
 
   assert.equal(
     body([entry("190", -10_000), entry("174", 60_000), entry("36", 120_000), entry("77", 180_000)]),
@@ -364,6 +364,24 @@ test("stopArrivalPayload body is one or two plain sentences from polled times on
   assert.equal(text, "Bus 10e arrives in 1 min. Then 174e in 2 min.");
   assert.equal(text.includes("15"), false);
   assert.equal(/stop|:|\n/.test(text), false);
+});
+
+test("stopArrivalPayload reads a bus under 60 s as arriving now, like the app's Arr, and floors later minutes", () => {
+  const registration = { stopCode: "09047", stopName: "Orchard Stn/Tang Plaza" };
+  const entry = (service, ms) => ({ service, operator: "SBST", bus: makeBus(now + ms), time: now + ms });
+  const body = (buses) => stopArrivalPayload({ registration, id: "stop-12345678", fire: { n: 1, window: 15, buses }, now }).aps.alert.body;
+
+  assert.equal(body([entry("190", 1_000)]), "Bus 190 is arriving now.");
+  assert.equal(body([entry("190", 59_000)]), "Bus 190 is arriving now.");
+  assert.equal(body([entry("190", 59_999)]), "Bus 190 is arriving now.");
+  assert.equal(body([entry("190", 60_000)]), "Bus 190 arrives in 1 min.");
+  assert.equal(body([entry("190", 119_000)]), "Bus 190 arrives in 1 min.");
+  assert.equal(body([entry("190", 120_000)]), "Bus 190 arrives in 2 min.");
+  assert.equal(
+    body([entry("190", 59_000), entry("174", 60_000), entry("36", 119_000), entry("77", 120_000)]),
+    "Bus 190 is arriving now. Then 174 in 1 min, 36 in 1 min and 77 in 2 min.",
+  );
+  assert.equal(body([entry("190", 59_000), entry("174", 30_000)]), "Buses 174 and 190 are arriving now.");
 });
 
 test("stopArrivalPayload keeps reported bus coordinates at 5 dp and leaves unreported buses without any", () => {

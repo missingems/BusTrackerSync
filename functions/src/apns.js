@@ -200,6 +200,7 @@ function arrivalHeaders({ id, fire, now }) {
 }
 
 const STOP_BODY_NAMED = 4;
+const ARRIVING_WITHIN = 60_000;
 
 function stopMinutes(time, at) {
   return `${Math.max(1, Math.floor((time - at) / 60_000))} min`;
@@ -215,8 +216,8 @@ function withMore(names, more) {
 
 function stopBody(items, at) {
   const sorted = [...items].sort((a, b) => a.time - b.time);
-  const due = sorted.filter((item) => item.time <= at);
-  const later = sorted.filter((item) => item.time > at);
+  const due = sorted.filter((item) => item.time - at < ARRIVING_WITHIN);
+  const later = sorted.filter((item) => item.time - at >= ARRIVING_WITHIN);
   let lead;
   let slots = STOP_BODY_NAMED;
   if (due.length >= 2) {
