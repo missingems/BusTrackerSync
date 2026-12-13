@@ -1,10 +1,14 @@
 const { coordinate } = require("./geo");
 
 const STOP_SETBACK = 5;
-const MAX_OFFSET = 350;
-const UPSTREAM_EDGE_OFFSET = 150;
+const MAX_OFFSET = 200;
+const UPSTREAM_EDGE_OFFSET = 100;
 const LOOP_TIE_SLACK = 60;
 const NOMINAL_SPEED = 5.5;
+const FASTEST_SPEED = 16;
+const SLOWEST_SPEED = 2;
+const EARLY_SLACK = 30;
+const LATE_SLACK = 180;
 const MAX_STOPS = 30;
 const MAX_SERVICES = 25;
 const MAX_SERVICE_STOPS = 16;
@@ -17,7 +21,7 @@ function roundCoord(value) {
 function parseRouteStops(raw, maxStops = MAX_STOPS) {
   if (!Array.isArray(raw) || raw.length < 2) return null;
   const result = [];
-  for (const entry of raw.slice(0, maxStops)) {
+  for (const entry of raw.slice(-maxStops)) {
     if (!Array.isArray(entry) || entry.length < 2) return null;
     const spot = coordinate(entry[0], entry[1]);
     if (!spot) return null;
@@ -97,6 +101,11 @@ function stopsAway(position, routeStops, { etaSeconds = null } = {}) {
   if (best.index === 0 && best.t === 0 && best.offset > UPSTREAM_EDGE_OFFSET) return null;
 
   const goal = target - STOP_SETBACK;
+  const remaining = Math.max(0, target - best.dist);
+  if (Number.isFinite(etaSeconds) && etaSeconds >= 0) {
+    if (etaSeconds + EARLY_SLACK < remaining / FASTEST_SPEED) return null;
+    if (etaSeconds > remaining / SLOWEST_SPEED + LATE_SLACK) return null;
+  }
   if (best.dist >= goal - 15) return 0;
 
   let ahead = 0;

@@ -22,9 +22,11 @@ const STOP_SHIFT = 30_000;
 const ALERT_LIMIT = 3;
 const STOP_ALERT_LIMIT = 10;
 const STOP_ALERT_BUSES = 5;
-const STOP_ALERT_HOLD = 120_000;
-const STOP_ALERT_ROLLOVER = 90_000;
 const STOP_ALERT_SHIFT = 30_000;
+const STOP_ALERT_GONE = 300_000;
+const STOP_ALERT_FRESH = 180_000;
+const STOP_ALERT_PER_SERVICE = 3;
+const STOP_ALERT_TRACKED = 40;
 const SERVICE_NO = /^[0-9A-Za-z]{1,5}$/;
 const ARRIVING = 60_000;
 const MAX_LEAD = 20;
@@ -324,6 +326,36 @@ function nextStop(registration, services, now) {
   };
 }
 
+function seenEntries(raw) {
+  if (!raw || typeof raw !== "object") return [];
+  const list = Array.isArray(raw) ? raw : Number.isFinite(raw.eta) ? [raw] : Object.values(raw);
+  return list
+    .filter((entry) => entry && Number.isFinite(entry.eta))
+    .map((entry) => ({
+      eta: entry.eta,
+      ...(Number.isFinite(entry.next) ? { next: entry.next } : {}),
+      at: Number.isFinite(entry.at) ? entry.at : 0,
+    }))
+    .sort((a, b) => a.eta - b.eta);
+}
+
+function isNewStopBus(entry, time, following, now) {
+  if (!(time - entry.eta > ROLLOVER_GAP)) return false;
+  if (entry.next != null && now - entry.at <= STOP_ALERT_FRESH) {
+    if (Math.abs(time - entry.next) <= ROLLOVER_GAP) return true;
+    if (entry.eta >= now - DEPARTED_AFTER) return false;
+    if (following != null && Math.abs(following - entry.next) <= ROLLOVER_GAP) return false;
+  }
+  return isNewBus({ previous: entry.eta, following: null, chosen: time, now });
+}
+
+function sameSeenEntry(a, b) {
+  return Math.abs(a.eta - b.eta) < STOP_ALERT_SHIFT
+    && (a.next == null) === (b.next == null)
+    && (a.next == null || Math.abs(a.next - b.next) < STOP_ALERT_SHIFT)
+    && b.at - a.at < 60_000;
+}
+
 function stopArrivalAlert(registration, services, now) {
   const kept = registration.stopAlerts ?? null;
   if (!registration.alertToken || !Number.isInteger(registration.alertWindow) || registration.alertWindow < 1) {
@@ -331,49 +363,53 @@ function stopArrivalAlert(registration, services, now) {
   }
 
   const cutoff = leadWindow(registration.alertWindow);
-  const incoming = [];
+  const current = new Map();
   for (const service of services ?? []) {
     const serviceNo = service?.ServiceNo;
-    if (typeof serviceNo !== "string" || !SERVICE_NO.test(serviceNo)) continue;
+    if (typeof serviceNo !== "string" || !SERVICE_NO.test(serviceNo) || current.has(serviceNo)) continue;
     const list = arrivals(service).filter(({ time }) => time >= now - DEPARTED_AFTER);
-    const first = list[0];
-    if (!first || first.time - now >= cutoff) continue;
-    incoming.push({
+    if (!list[0]) continue;
+    current.set(serviceNo, {
       service: serviceNo,
       operator: service.Operator || null,
-      bus: first.bus,
-      time: first.time,
+      bus: list[0].bus,
+      time: list[0].time,
+      following: list[1]?.time ?? null,
     });
   }
-  incoming.sort((a, b) => a.time - b.time || a.service.localeCompare(b.service));
+  const incoming = [...current.values()]
+    .filter((item) => item.time - now < cutoff)
+    .sort((a, b) => a.time - b.time || a.service.localeCompare(b.service));
   const picked = incoming.slice(0, STOP_ALERT_BUSES);
-  const pickedByService = Object.fromEntries(picked.map((item) => [item.service, item]));
+  const pickedServices = new Set(picked.map((item) => item.service));
 
   const count = kept?.count ?? 0;
   const prevSeen = kept?.seen && typeof kept.seen === "object" ? kept.seen : {};
-  const liveSeen = {};
-  for (const [serviceNo, entry] of Object.entries(prevSeen)) {
-    if (!entry || !Number.isFinite(entry.eta)) continue;
-    if (entry.eta < now - DEPARTED_AFTER) continue;
-    if (!pickedByService[serviceNo] && now - (entry.at ?? 0) > STOP_ALERT_HOLD) continue;
-    liveSeen[serviceNo] = entry;
+  const tracked = {};
+  for (const [serviceNo, raw] of Object.entries(prevSeen)) {
+    const entries = seenEntries(raw).filter((entry) => entry.eta >= now - STOP_ALERT_GONE);
+    if (entries.length) tracked[serviceNo] = entries;
   }
 
-  const isNew = (item) => {
-    const prev = liveSeen[item.service];
-    if (!prev) return true;
-    return item.time > prev.eta + STOP_ALERT_ROLLOVER && prev.eta <= now + ROLLOVER_GAP;
-  };
-  const hasNew = picked.some(isNew);
-
-  const nextSeen = { ...liveSeen };
-  for (const item of picked) {
-    nextSeen[item.service] = { eta: item.time, at: now };
+  for (const item of current.values()) {
+    const entries = tracked[item.service] ?? [];
+    const nearest = entries.reduce((best, entry) => (best == null || Math.abs(entry.eta - item.time) < Math.abs(best.eta - item.time) ? entry : best), null);
+    item.isNew = nearest == null || isNewStopBus(nearest, item.time, item.following, now);
+    if (nearest == null) continue;
+    if (!item.isNew) {
+      nearest.eta = item.time;
+      if (item.following != null) nearest.next = item.following;
+      else delete nearest.next;
+      nearest.at = now;
+    } else if (!pickedServices.has(item.service)) {
+      nearest.next = item.time;
+      nearest.at = now;
+    }
   }
 
   let nextCount = count;
   let fire = null;
-  if (picked.length > 0 && hasNew && count < STOP_ALERT_LIMIT) {
+  if (picked.length > 0 && picked.some((item) => item.isNew) && count < STOP_ALERT_LIMIT) {
     nextCount = count + 1;
     const routes = registration.routeStopsByService ?? {};
     const buses = picked.map((item) => {
@@ -390,18 +426,36 @@ function stopArrivalAlert(registration, services, now) {
     });
     fire = { n: nextCount, window: registration.alertWindow, buses };
   }
+  for (const item of picked) {
+    if (!item.isNew) continue;
+    tracked[item.service] = [...(tracked[item.service] ?? []), {
+      eta: item.time,
+      ...(item.following != null ? { next: item.following } : {}),
+      at: now,
+    }];
+  }
+
+  const flat = Object.entries(tracked).flatMap(([serviceNo, entries]) => entries
+    .sort((a, b) => b.eta - a.eta)
+    .slice(0, STOP_ALERT_PER_SERVICE)
+    .map((entry) => ({ serviceNo, entry })));
+  flat.sort((a, b) => b.entry.at - a.entry.at || a.serviceNo.localeCompare(b.serviceNo));
+  const nextSeen = {};
+  for (const { serviceNo, entry } of flat.slice(0, STOP_ALERT_TRACKED)) {
+    (nextSeen[serviceNo] ??= []).push(entry);
+  }
+  for (const entries of Object.values(nextSeen)) entries.sort((a, b) => a.eta - b.eta);
 
   const prevKeys = Object.keys(prevSeen).sort();
   const nextKeys = Object.keys(nextSeen).sort();
-  const keysChanged = prevKeys.length !== nextKeys.length || prevKeys.some((key, index) => key !== nextKeys[index]);
-  const shifted = !keysChanged && nextKeys.some((key) => {
-    const prev = prevSeen[key];
-    const next = nextSeen[key];
-    return Math.abs((prev?.eta ?? 0) - next.eta) >= STOP_ALERT_SHIFT
-      || (pickedByService[key] && now - (prev?.at ?? 0) >= 60_000);
+  const shape = prevKeys.length !== nextKeys.length || prevKeys.some((key, index) => key !== nextKeys[index]);
+  const moved = !shape && nextKeys.some((key) => {
+    const before = seenEntries(prevSeen[key]);
+    const after = nextSeen[key];
+    return before.length !== after.length || after.some((entry, index) => !sameSeenEntry(before[index], entry));
   });
-  const changed = fire != null || kept == null || kept.count !== nextCount || keysChanged || shifted;
-  const stopAlerts = Object.keys(nextSeen).length ? { count: nextCount, seen: nextSeen } : { count: nextCount };
+  const changed = fire != null || kept == null || kept.count !== nextCount || shape || moved;
+  const stopAlerts = nextKeys.length ? { count: nextCount, seen: nextSeen } : { count: nextCount };
   return { stopAlerts, fire, changed };
 }
 

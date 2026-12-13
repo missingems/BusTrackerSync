@@ -153,7 +153,7 @@ test("stopArrivalAlert groups incoming buses within window, includes stopsAway, 
   assert.equal(payload.aps.alert.title, "Blk 147");
   assert.equal(
     payload.aps.alert.body,
-    "Bus 13, 133 and Bus 145 are arriving in 3 min\n13: 1 min (1 stop) · 133: 2 min (2 stops) · 145: 3 min (3 stops)",
+    "Bus 13, 133 and 145 are arriving, first in 1 min\n13: 1 min (1 stop) · 133: 2 min (2 stops) · 145: 3 min (3 stops)",
   );
   assert.equal(payload.arrival.kind, "stop");
   assert.equal(payload.arrival.buses.length, 3);
@@ -161,6 +161,7 @@ test("stopArrivalAlert groups incoming buses within window, includes stopsAway, 
 
   const headers = stopArrivalHeaders({ id: "stop-12345678", now });
   assert.match(headers["apns-collapse-id"], /^stop-arr-/);
+  assert.equal("interruption-level" in payload.aps, false);
 
   const afterFirst = { ...reg, stopAlerts: first.stopAlerts };
   const repeat = stopArrivalAlert(afterFirst, services, now + 20_000);
@@ -288,4 +289,227 @@ test("pollRound skips stop alert when the stop Live Activity token is gone", asy
   assert.equal(stats.removed, 1);
   assert.equal(stats.alerts, 0);
   assert.equal(sent.filter((p) => p.pushType === "alert").length, 0);
+});
+
+const stopReg = (extra = {}) => ({
+  kind: "stop",
+  token: TOKEN,
+  stopCode: "52051",
+  stopName: "Blk 147",
+  environment: "sandbox",
+  expires: now + 3_600_000,
+  createdAt: now - 60_000,
+  alertToken: ALERT_TOKEN,
+  alertWindow: 4,
+  routeStopsByService: { "13": straightRoute },
+  ...extra,
+});
+const svc = (no, time, followingTime = null) => ({
+  ServiceNo: no,
+  Operator: "SBST",
+  NextBus: makeBus(time),
+  ...(followingTime != null ? { NextBus2: makeBus(followingTime) } : {}),
+});
+function runStopPolls(reg, steps) {
+  let state = reg;
+  return steps.map(([offset, services]) => {
+    const result = stopArrivalAlert(state, services, now + offset);
+    state = { ...state, stopAlerts: result.stopAlerts };
+    return result;
+  });
+}
+
+test("stopArrivalPayload headline uses polled minutes only, never the alert window", () => {
+  const registration = { stopCode: "52051", stopName: "Blk 147" };
+  const fire = {
+    n: 1,
+    window: 15,
+    buses: [
+      { service: "10e", operator: "SBST", bus: makeBus(now + 60_000), time: now + 60_000 },
+      { service: "174e", operator: "SBST", bus: makeBus(now + 120_000), time: now + 120_000 },
+      { service: "963R", operator: "SBST", bus: makeBus(now + 150_000), time: now + 150_000 },
+    ],
+  };
+  const payload = stopArrivalPayload({ registration, id: "stop-12345678", fire, now });
+  assert.equal(payload.aps.alert.body, "Bus 10e, 174e and 963R are arriving, first in 1 min\n10e: 1 min · 174e: 2 min · 963R: 2 min");
+  assert.equal(payload.aps.alert.body.includes("15"), false);
+  assert.equal("interruption-level" in payload.aps, false);
+
+  const two = stopArrivalPayload({ registration, id: "stop-12345678", fire: { ...fire, buses: fire.buses.slice(0, 2) }, now });
+  assert.equal(two.aps.alert.body.split("\n")[0], "Bus 10e and 174e are arriving, first in 1 min");
+
+  const due = stopArrivalPayload({ registration, id: "stop-12345678", fire: { ...fire, buses: [{ ...fire.buses[0], time: now - 10_000 }, fire.buses[1]] }, now });
+  assert.equal(due.aps.alert.body, "Bus 10e and 174e are arriving, first now\n10e: Arr · 174e: 2 min");
+
+  const sub = stopArrivalPayload({ registration, id: "stop-12345678", fire: { ...fire, buses: [{ ...fire.buses[0], time: now + 20_000 }] }, now });
+  assert.equal(sub.aps.alert.body, "Bus 10e is arriving in 1 min");
+});
+
+test("stopArrivalAlert does not re-alert a bus whose ETA jumps later", () => {
+  const withFollower = runStopPolls(stopReg(), [
+    [0, [svc("13", now + 40_000, now + 600_000)]],
+    [20_000, [svc("13", now + 200_000, now + 600_000)]],
+  ]);
+  assert.ok(withFollower[0].fire);
+  assert.equal(withFollower[1].fire, null);
+
+  const alone = runStopPolls(stopReg(), [
+    [0, [svc("13", now + 40_000)]],
+    [20_000, [svc("13", now + 200_000)]],
+  ]);
+  assert.ok(alone[0].fire);
+  assert.equal(alone[1].fire, null);
+});
+
+test("stopArrivalAlert does not re-alert the same bus after a gap in successful polls", () => {
+  const results = runStopPolls(stopReg(), [
+    [0, [svc("13", now + 40_000, now + 700_000)]],
+    [100_000, [svc("13", now + 130_000, now + 700_000)]],
+  ]);
+  assert.ok(results[0].fire);
+  assert.equal(results[1].fire, null);
+
+  const slipped = runStopPolls(stopReg(), [
+    [0, [svc("13", now + 40_000)]],
+    [100_000, [svc("13", now + 125_000)]],
+  ]);
+  assert.equal(slipped[1].fire, null);
+});
+
+test("stopArrivalAlert does not re-alert after a window-edge flicker longer than two minutes", () => {
+  const results = runStopPolls(stopReg(), [
+    [0, [svc("13", now + 280_000)]],
+    [60_000, [svc("13", now + 400_000)]],
+    [130_000, [svc("13", now + 430_000)]],
+    [200_000, [svc("13", now + 450_000)]],
+  ]);
+  assert.ok(results[0].fire);
+  assert.equal(results[1].fire, null);
+  assert.equal(results[2].fire, null);
+  assert.equal(results[3].fire, null);
+});
+
+test("stopArrivalAlert does not re-alert a service pushed out of the top five for a while", () => {
+  const crowd = ["A1", "A2", "A3", "A4", "A5"].map((no, i) => svc(no, now + 680_000 + i * 1_000));
+  const reg = stopReg({ alertWindow: 15, routeStopsByService: null });
+  const results = runStopPolls(reg, [
+    [0, [svc("13", now + 700_000)]],
+    [50_000, [svc("13", now + 700_000), ...crowd]],
+    [250_000, [svc("13", now + 700_000), ...crowd]],
+    [350_000, [svc("13", now + 700_000)]],
+  ]);
+  assert.ok(results[0].fire);
+  assert.ok(results[1].fire);
+  assert.deepEqual(results[1].fire.buses.map((bus) => bus.service), ["A1", "A2", "A3", "A4", "A5"]);
+  assert.equal(results[2].fire, null);
+  assert.equal(results[3].fire, null);
+});
+
+test("stopArrivalAlert alerts the next bus when the front bus is dropped while still minutes away", () => {
+  const reg = stopReg({ alertWindow: 15 });
+  const results = runStopPolls(reg, [
+    [0, [svc("13", now + 120_000, now + 480_000)]],
+    [30_000, [svc("13", now + 480_000)]],
+    [60_000, [svc("13", now + 470_000)]],
+  ]);
+  assert.ok(results[0].fire);
+  assert.ok(results[1].fire);
+  assert.equal(results[1].fire.n, 2);
+  assert.equal(results[1].fire.buses[0].time, now + 480_000);
+  assert.equal(results[2].fire, null);
+});
+
+test("stopArrivalAlert alerts a replacement bus whose ETA is re-estimated while it is still outside the window", () => {
+  const results = runStopPolls(stopReg(), [
+    [0, [svc("13", now + 60_000, now + 600_000)]],
+    [100_000, [svc("13", now + 600_000)]],
+    [150_000, [svc("13", now + 690_000)]],
+    [400_000, [svc("13", now + 690_000)]],
+  ]);
+  assert.ok(results[0].fire);
+  assert.equal(results[1].fire, null);
+  assert.equal(results[2].fire, null);
+  assert.ok(results[3].fire);
+  assert.equal(results[3].fire.n, 2);
+});
+
+test("stopArrivalAlert does not re-alert the front bus if it reappears after a dropout", () => {
+  const reg = stopReg({ alertWindow: 15 });
+  const results = runStopPolls(reg, [
+    [0, [svc("13", now + 120_000, now + 480_000)]],
+    [30_000, [svc("13", now + 480_000)]],
+    [60_000, [svc("13", now + 70_000, now + 480_000)]],
+  ]);
+  assert.ok(results[1].fire);
+  assert.equal(results[2].fire, null);
+});
+
+test("stopArrivalAlert alerts a bunched second bus that is more than a minute behind the first", () => {
+  const results = runStopPolls(stopReg(), [
+    [0, [svc("13", now + 50_000, now + 120_000)]],
+    [10_000, [svc("13", now + 50_000, now + 120_000)]],
+    [20_000, [svc("13", now + 120_000)]],
+    [60_000, [svc("13", now + 120_000)]],
+  ]);
+  assert.ok(results[0].fire);
+  assert.equal(results[1].fire, null);
+  assert.ok(results[2].fire);
+  assert.equal(results[2].fire.n, 2);
+  assert.equal(results[3].fire, null);
+});
+
+test("stopArrivalAlert keeps stored bus tracking small and reads the older single-entry format", () => {
+  let state = stopReg({ alertWindow: 10 });
+  let clock = 0;
+  for (let i = 0; i < 6; i += 1) {
+    const result = stopArrivalAlert(state, [svc("13", now + clock + 60_000)], now + clock);
+    state = { ...state, stopAlerts: result.stopAlerts };
+    clock += 400_000;
+  }
+  assert.ok(state.stopAlerts.seen["13"].length <= 3);
+  assert.ok(Object.keys(state.stopAlerts.seen).length <= 40);
+
+  const legacy = stopReg({ stopAlerts: { count: 1, seen: { "13": { eta: now + 60_000, at: now } } } });
+  const result = stopArrivalAlert(legacy, [svc("13", now + 70_000)], now + 20_000);
+  assert.equal(result.fire, null);
+});
+
+test("stopsAway keeps the last stops of an over-long chain, ending at the target", () => {
+  const long = Array.from({ length: 40 }, (_, i) => [1.3, 103.8 + i * 0.0036]);
+  const parsed = parseRouteStops(long, 30);
+  assert.equal(parsed.length, 30);
+  assert.deepEqual(parsed[0], [1.3, roundTo(103.8 + 10 * 0.0036)]);
+  assert.deepEqual(parsed[29], [1.3, roundTo(103.8 + 39 * 0.0036)]);
+  const byService = parseStopRoutes({ "13": long });
+  assert.equal(byService["13"].length, 16);
+  assert.deepEqual(byService["13"][15], [1.3, roundTo(103.8 + 39 * 0.0036)]);
+});
+
+function roundTo(value) {
+  return Math.round(value * 1e5) / 1e5;
+}
+
+test("stopsAway drops counts that are off-route or inconsistent with the polled ETA", () => {
+  const nearTarget = { lat: 1.3000, lng: 103.8490 };
+  assert.equal(stopsAway(nearTarget, straightRoute, { etaSeconds: 60 }), 1);
+  assert.equal(stopsAway(nearTarget, straightRoute, { etaSeconds: 540 }), null);
+  assert.equal(stopsAway({ lat: 1.3000, lng: 103.8418 }, straightRoute, { etaSeconds: 20 }), null);
+  assert.equal(stopsAway({ lat: 1.3000, lng: 103.8454 }, straightRoute, { etaSeconds: 900 }), null);
+  assert.equal(stopsAway({ lat: 1.3000, lng: 103.8454 }, straightRoute, { etaSeconds: 150 }), 2);
+  assert.equal(stopsAway({ lat: 1.3000, lng: 103.85075 }, straightRoute, { etaSeconds: 600 }), null);
+  assert.equal(stopsAway({ lat: 1.3027, lng: 103.8490 }, straightRoute, { etaSeconds: 60 }), null);
+  assert.equal(stopsAway({ lat: 1.3014, lng: 103.8490 }, straightRoute, { etaSeconds: 60 }), 1);
+  assert.equal(stopsAway({ lat: 1.3027, lng: 103.8508 }, straightRoute, { etaSeconds: 900 }), null);
+  assert.equal(stopsAway({ lat: 1.3010, lng: 103.8390 }, straightRoute, { etaSeconds: 900 }), null);
+
+  const wide = [[1.3, 103.8400], [1.3, 103.8445], [1.3, 103.8490]];
+  assert.equal(stopsAway({ lat: 1.3, lng: 103.8445 }, wide, { etaSeconds: 540 }), null);
+  assert.equal(stopsAway({ lat: 1.3, lng: 103.8445 }, wide, { etaSeconds: 150 }), 1);
+});
+
+test("stopName is cleaned of control characters and newlines", () => {
+  const fields = alertFields({ alertToken: ALERT_TOKEN, stopName: "  Blk\n147\r\u0007\u202eHub\t " });
+  assert.equal(fields.stopName, "Blk 147 Hub");
+  assert.equal(stopAlertFields({ alertToken: ALERT_TOKEN, alertWindow: 3, stopName: "\n\t\u0000" }).stopName, null);
+  assert.equal(stopAlertFields({ alertToken: ALERT_TOKEN, alertWindow: 3, stopName: "Opp Blk 5\u2028Line" }).stopName, "Opp Blk 5 Line");
 });

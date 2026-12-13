@@ -201,8 +201,12 @@ function arrivalHeaders({ id, fire, now }) {
 function joinBusNames(services) {
   if (services.length === 0) return "";
   if (services.length === 1) return `Bus ${services[0]}`;
-  if (services.length === 2) return `Bus ${services[0]} and Bus ${services[1]}`;
-  return `Bus ${services.slice(0, -1).join(", ")} and Bus ${services[services.length - 1]}`;
+  return `Bus ${services.slice(0, -1).join(", ")} and ${services[services.length - 1]}`;
+}
+
+function stopWhen(time, at, due) {
+  if (time <= at) return due;
+  return `${Math.max(1, Math.floor((time - at) / 60_000))} min`;
 }
 
 function stopArrivalPayload({ registration, id, fire, now }) {
@@ -230,21 +234,20 @@ function stopArrivalPayload({ registration, id, fire, now }) {
   let body;
   if (buses.length === 1) {
     const single = fire.buses[0];
-    const mins = Math.floor((single.time - at) / 60_000);
-    const when = mins <= 0 ? "now" : `in ${mins} min`;
+    const when = single.time <= at ? "now" : `in ${stopWhen(single.time, at, "now")}`;
     const away = Number.isInteger(single.stopsAway) && single.stopsAway > 0
       ? ` (${single.stopsAway === 1 ? "1 stop away" : `${single.stopsAway} stops away`})`
       : "";
     body = `Bus ${single.service} is arriving ${when}${away}`;
   } else {
-    const headline = `${joinBusNames(buses.map((bus) => bus.service))} are arriving in ${fire.window} min`;
+    const soonest = Math.min(...fire.buses.map((item) => item.time));
+    const first = soonest <= at ? "now" : `in ${stopWhen(soonest, at, "now")}`;
+    const headline = `${joinBusNames(buses.map((bus) => bus.service))} are arriving, first ${first}`;
     const details = fire.buses.map((item) => {
-      const mins = Math.floor((item.time - at) / 60_000);
-      const when = mins <= 0 ? "Arr" : `${mins} min`;
       const away = Number.isInteger(item.stopsAway) && item.stopsAway > 0
         ? ` (${item.stopsAway === 1 ? "1 stop" : `${item.stopsAway} stops`})`
         : "";
-      return `${item.service}: ${when}${away}`;
+      return `${item.service}: ${stopWhen(item.time, at, "Arr")}${away}`;
     }).join(" · ");
     body = `${headline}\n${details}`;
   }
@@ -255,7 +258,6 @@ function stopArrivalPayload({ registration, id, fire, now }) {
       sound: "default",
       category: "STOP_ARRIVING",
       "thread-id": `stop-arrival-${id}`,
-      "interruption-level": "time-sensitive",
     },
     arrival: {
       kind: "stop",

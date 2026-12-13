@@ -8,8 +8,10 @@ const MAX_ALERT_LEADS = 3;
 const MAX_ALERT_WALK = 30;
 const MAX_STOP_ALERT_WINDOW = 15;
 
+const UNSAFE_CHARS = /[\p{Cc}\p{Zl}\p{Zp}\u200e\u200f\u202a-\u202e\u2066-\u2069]+/gu;
+
 function cleanStopName(stopName) {
-  return typeof stopName === "string" ? Array.from(stopName.trim()).slice(0, MAX_STOP_NAME).join("").trim() || null : null;
+  return typeof stopName === "string" ? Array.from(stopName.replace(UNSAFE_CHARS, " ").trim()).slice(0, MAX_STOP_NAME).join("").trim() || null : null;
 }
 
 function alertFields(body) {
