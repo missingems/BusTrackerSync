@@ -68,6 +68,7 @@ function assemble(rows, sequences) {
   const calls = servicesByStop(routes);
   const map = new Map();
   map.routes = routes;
+  map.servicesKnown = Boolean(sequences);
   for (const [code, row] of Object.entries(rows)) {
     const [name, road, lat, lon] = row;
     map.set(code, { code, name, road, lat, lon, services: [...(calls.get(code) ?? [])].sort(byService), words: `${name} ${road}`.toLowerCase().match(WORDS) ?? [] });
@@ -77,35 +78,44 @@ function assemble(rows, sequences) {
 
 function makeCatalogue({ store, sequences, fetchStops, now = () => Date.now(), log = console }) {
   let cache = null;
+  let memo = null;
   let failedAt = -Infinity;
   let pending = null;
 
   async function rebuild() {
     const at = now();
-    const stored = (await store().get()).val();
-    let rows = stored?.stops && at - (stored.at ?? 0) < REFRESH ? stored.stops : null;
     let stale = false;
-    if (!rows) {
-      try {
-        rows = compact(await fetchStops());
-        if (Object.keys(rows).length < 1000) throw new Error("too few stops");
+    if (!(memo && at - memo.at < REFRESH)) {
+      const stored = (await store().get()).val();
+      let rows = stored?.stops && at - (stored.at ?? 0) < REFRESH ? stored.stops : null;
+      if (!rows) {
         try {
-          await store().set({ at, stops: rows });
-        } catch {
-          log.warn?.("aiStops store failed");
+          rows = compact(await fetchStops());
+          if (Object.keys(rows).length < 1000) throw new Error("too few stops");
+          try {
+            await store().set({ at, stops: rows });
+          } catch {
+            log.warn?.("aiStops store failed");
+          }
+        } catch (error) {
+          log.warn?.(`aiStops fetch failed ${/LTA \d+/.exec(String(error?.message))?.[0] ?? ""}`.trim());
+          rows = stored?.stops ?? null;
+          stale = true;
         }
-      } catch (error) {
-        log.warn?.(`aiStops fetch failed ${/LTA \d+/.exec(String(error?.message))?.[0] ?? ""}`.trim());
-        rows = stored?.stops ?? null;
-        stale = true;
       }
+      if (!rows) {
+        failedAt = at;
+        return cache?.map ?? null;
+      }
+      memo = { at: stale ? at - REFRESH + STALE_RETRY : at, rows };
     }
-    const lists = rows ? (await sequences().get()).val() : null;
-    if (!rows || !lists) {
-      failedAt = at;
-      return cache?.map ?? null;
+    let lists = null;
+    try {
+      lists = (await sequences().get()).val();
+    } catch {
+      log.warn?.("aiStops serviceStops unreadable");
     }
-    cache = { at: stale ? at - REFRESH + STALE_RETRY : at, map: assemble(rows, lists) };
+    cache = { at: stale || !lists ? at - REFRESH + STALE_RETRY : at, map: assemble(memo.rows, lists) };
     return cache.map;
   }
 

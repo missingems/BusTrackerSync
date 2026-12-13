@@ -6,7 +6,8 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { defineSecret, defineString, defineInt } = require("firebase-functions/params");
 const { APNs, RecordingAPNs } = require("./apns");
 const { pollFor, pollRound, fetchStop } = require("./poller");
-const { proOwner, proCheck, proStatus } = require("./entitlement");
+const { proOwner, proCheck, makeProStatus } = require("./entitlement");
+const { makeRcGate } = require("./rcGate");
 const { claim } = require("./owners");
 const { makeOpsHandler } = require("./ops");
 const { recordRun } = require("./stats");
@@ -52,6 +53,19 @@ const starters = () => getDatabase().ref("liveActivityStarters");
 const aiLinks = () => getDatabase().ref("aiLinks");
 const aiPairing = () => getDatabase().ref("aiPairing");
 const aiRules = () => getDatabase().ref("aiRules");
+const aiProStatus = makeProStatus({
+  secret: revenueCatKey,
+  allow: makeRcGate({
+    store: aiPairing,
+    salt: () => {
+      try {
+        return AI_LINK_SECRET.value();
+      } catch {
+        return "";
+      }
+    },
+  }),
+});
 const aiStops = makeCatalogue({
   store: () => getDatabase().ref("aiStops"),
   sequences: () => getDatabase().ref("serviceStops"),
@@ -240,13 +254,13 @@ if (emulated) {
 }
 
 exports.liveActivityStart = onRequest(
-  { region: REGION, maxInstances: 5, secrets: [LTA_ACCOUNT_KEY, APNS_KEY, ...(REVENUECAT_SECRET ? [REVENUECAT_SECRET] : [])] },
+  { region: REGION, maxInstances: 5, secrets: [LTA_ACCOUNT_KEY, APNS_KEY, AI_LINK_SECRET, ...(REVENUECAT_SECRET ? [REVENUECAT_SECRET] : [])] },
   makeStartHandler({
     starters,
     owners,
     activities,
     proOwner,
-    proStatus: (transaction, customer) => proStatus({ transaction, customer, secret: revenueCatKey() }),
+    proStatus: aiProStatus,
     fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
     makeAPNs: () => makeAPNs(),
     emulated,
@@ -262,7 +276,7 @@ exports.aiLink = onRequest(
     pairings: aiPairing,
     starters,
     proOwner,
-    proStatus: (transaction, customer) => proStatus({ transaction, customer, secret: revenueCatKey() }),
+    proStatus: aiProStatus,
     stops: aiStops,
     ruleIndex: aiRules,
     fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),

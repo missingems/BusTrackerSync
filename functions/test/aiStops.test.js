@@ -90,9 +90,11 @@ test("with nothing stored and LTA down it is unavailable, and tries again after 
   assert.equal((await context.load()).size, 1200);
 });
 
-test("a short or missing serviceStops makes it unavailable instead of guessing services", async () => {
+test("a missing serviceStops leaves stops known but services unknown instead of guessing, and a short stop list is unavailable", async () => {
   const none = setup({ stored: { at: NOW, stops: rows }, lists: null });
-  assert.equal(await none.load(), null);
+  const bare = await none.load();
+  assert.equal(bare.servicesKnown, false);
+  assert.deepEqual(bare.get("01012").services, []);
   const tiny = setup({ fetched: many.slice(0, 10) });
   assert.equal(await tiny.load(), null);
   assert.equal((await tiny.store().get()).val(), null);

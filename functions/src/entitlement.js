@@ -71,9 +71,16 @@ const REVENUECAT_URL = "https://api.revenuecat.com/v1/subscribers/";
 const REVENUECAT_ENTITLEMENT = "pro";
 const REVENUECAT_TIMEOUT = 5000;
 const REVENUECAT_SKEW = 10 * 60 * 1000;
+const REVENUECAT_CUSTOMER = /^\$RCAnonymousID:[0-9a-f]{32}$/;
+const POSITIVE_FOR = 60 * 60 * 1000;
+const NEGATIVE_FOR = 5 * 60 * 1000;
+const MAX_CACHED = 500;
+
+const validCustomer = (customer) => typeof customer === "string" && REVENUECAT_CUSTOMER.test(customer);
+const rcOwner = (original) => crypto.createHash("sha256").update(`rc:${original}`).digest("hex").slice(0, 32);
 
 async function revenueCatCheck({ customer, secret, fetcher = fetch, now = Date.now() }) {
-  if (typeof customer !== "string" || !customer || typeof secret !== "string" || !secret) return { off: true, owner: null, reason: "no customer" };
+  if (!validCustomer(customer) || typeof secret !== "string" || !secret) return { off: true, owner: null, reason: "no customer" };
   let response;
   try {
     response = await fetcher(`${REVENUECAT_URL}${encodeURIComponent(customer)}`, {
@@ -101,16 +108,28 @@ async function revenueCatCheck({ customer, secret, fetcher = fetch, now = Date.n
   const stated = Date.parse(body.request_date);
   const reference = Number.isFinite(stated) && Math.abs(stated - now) <= REVENUECAT_SKEW ? stated : now;
   if (expires !== null && expires <= reference) return { owner: null, reason: "expired" };
-  return { owner: crypto.createHash("sha256").update(original).digest("hex").slice(0, 32), reason: null, expires };
+  return { owner: rcOwner(original), legacy: crypto.createHash("sha256").update(original).digest("hex").slice(0, 32), reason: null, expires };
 }
 
-async function proStatus({ transaction, customer, secret, fetcher, now = Date.now() }) {
-  const apple = await proCheck(transaction, now);
-  if (apple.owner) return { owner: apple.owner, expires: apple.expires ?? null, proof: "apple" };
-  if (customer == null || !secret) return { owner: null, expires: null };
-  const found = await revenueCatCheck({ customer, secret, fetcher, now });
-  if (found.unavailable) return { owner: null, expires: null, unavailable: true };
-  return found.owner ? { owner: found.owner, expires: found.expires ?? null, proof: "revenuecat" } : { owner: null, expires: null };
+function makeProStatus({ secret = () => "", fetcher, allow, now = () => Date.now() }) {
+  const cache = new Map();
+  return async function proStatus(transaction, customer, { ip, scope } = {}) {
+    const at = now();
+    const apple = await proCheck(transaction, at);
+    if (apple.owner) return { owner: apple.owner, expires: apple.expires ?? null, proof: "apple" };
+    const key = secret();
+    if (!validCustomer(customer) || !key) return { owner: null, expires: null };
+    const id = crypto.createHash("sha256").update(customer).digest("hex").slice(0, 32);
+    const hit = cache.get(id);
+    if (hit && at - hit.at < (hit.result.owner ? POSITIVE_FOR : NEGATIVE_FOR) && (hit.result.expires == null || hit.result.expires > at)) return hit.result;
+    if (allow && !(await allow({ ip, scope }))) return { owner: null, expires: null, limited: true };
+    const found = await revenueCatCheck({ customer, secret: key, fetcher, now: at });
+    if (found.unavailable) return { owner: null, expires: null, unavailable: true };
+    const result = found.owner ? { owner: found.owner, legacy: found.legacy, expires: found.expires ?? null, proof: "revenuecat" } : { owner: null, expires: null };
+    if (cache.size >= MAX_CACHED) cache.delete(cache.keys().next().value);
+    cache.set(id, { at, result });
+    return result;
+  };
 }
 
-module.exports = { proOwner, proCheck, proStatus, revenueCatCheck, refusal, owner, entitled, PRO_PRODUCT_IDS };
+module.exports = { proOwner, proCheck, makeProStatus, validCustomer, revenueCatCheck, refusal, owner, entitled, PRO_PRODUCT_IDS };

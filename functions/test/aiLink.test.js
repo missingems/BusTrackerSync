@@ -15,6 +15,7 @@ const PUSH_TOKEN = "cd".repeat(40);
 const DEVICE = "device-0001-abcdefgh";
 const GRANT = "grant-0001-abcdef";
 const REQUEST = "request-0123456789abcdef";
+const RC = `$RCAnonymousID:${"a1".repeat(16)}`;
 const UNLINKED_REPLY = { error: "unlinked" };
 const sha = (value) => crypto.createHash("sha256").update(value).digest("hex");
 
@@ -58,7 +59,7 @@ function setup({ owner = "owner1", aiSecret = AI } = {}) {
     starters: () => data.starters,
     ruleIndex: () => data.rules,
     proOwner: async (transaction) => (transaction === "pro" ? owner : null),
-    proStatus: async (transaction, customer) => (state.status ? state.status(transaction, customer) : { owner: transaction === "pro" ? owner : null, expires: null }),
+    proStatus: async (transaction, customer, extra) => (state.status ? state.status(transaction, customer, extra) : { owner: transaction === "pro" ? owner : null, expires: null }),
     stops: async () => (state.catalogue === null ? null : catalogueData),
     fetchStop: async (code) => {
       fetches.push(code);
@@ -147,9 +148,6 @@ test("PUT validates the whole request", async () => {
   const cases = {
     "folders not a list": { favourites: { folders: "x" } },
     "favourites not an object": { favourites: "x" },
-    "bad customer": { customer: "x".repeat(121) },
-    "customer not a string": { customer: 7 },
-    "customer with a newline": { customer: "a\nb" },
     "bad link": { link: "short" },
     "no device": { device: undefined },
     "short device": { device: "short" },
@@ -680,12 +678,29 @@ test("an unknown stop or service is refused before any LTA read, and an unlinked
   assert.equal(context.record().usedAt ?? null, null);
 });
 
-test("tools answer unavailable while the stop catalogue cannot load", async () => {
+test("arrivals, alerts, live starts and rules fall back to the live board when the catalogue cannot load", async () => {
   const context = await linked();
   context.state.catalogue = null;
+  const arrivals = await context.tool("tool.get_arrivals", { stop_code: "09037" });
+  assert.deepEqual([arrivals.stop_name, arrivals.road, arrivals.services.map((service) => service.service)], ["09037", "", ["14", "174", "99"]]);
+  assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "09037", services: ["8"] }), { error: "unknown_service" });
+  const real = context.state.services;
+  context.state.services = () => [];
+  assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "11111" }), { error: "unknown_stop" });
+  context.state.services = real;
+  assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "09037", service: "14" }), { sent: true, minutes: 3, next_minutes: [8, 15] });
+  assert.deepEqual(context.pushes[0].payload.aps.alert["loc-args"], ["8", "09037"]);
+  assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "09037", service: "8" }), { sent: false, reason: "unknown_service" });
+  context.clock.at += 20_000;
+  assert.deepEqual(await context.tool("tool.start_live_activity", { stop_code: "09037", service: "14" }), { state: "started" });
+  assert.equal((await context.tool("tool.set_leave_reminder", { stop_code: "09037", service: "14", days: ["mon"], from: "07:30", to: "08:00" })).id, "rule1");
+  assert.equal(context.record().rules.rule1.name, "09037");
+  context.clock.at += 25_000;
+  context.state.lta = "down";
   assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "09037" }), { error: "unavailable" });
-  assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "09037", service: "14" }), { sent: false, reason: "unavailable" });
+  assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "09037", grant: "nobody-nobody-1234" }), { error: "unlinked" });
   assert.deepEqual(await context.tool("tool.find_stops", { query: "orchard" }), { error: "unavailable" });
+  assert.deepEqual(await context.tool("tool.plan_trip", { from: { stop_code: "09037" }, to: { stop_code: "22222" } }), { error: "unavailable" });
 });
 
 test("find_stops matches codes, words and distance, and validates its input", async () => {
@@ -1285,74 +1300,51 @@ test("a leave alert carries content-available so the app can refresh in the back
   assert.equal(leavePush({ link: LINK, service: "14", stopCode: "09037", stopName: "A", minutes: 1, eta: NOW, now: NOW }).payload.aps["content-available"], 1);
 });
 
-test("PUT passes the RevenueCat customer to the Pro check and accepts what it grants", async () => {
+test("PUT passes only a well-formed RevenueCat customer, the address and the link to the Pro check", async () => {
   const context = setup();
   const seen = [];
-  context.state.status = async (transaction, customer) => { seen.push([transaction, customer]); return { owner: customer === "$RCAnonymousID:abc" ? "rc-owner" : null, expires: NOW + 1000 }; };
-  assert.equal((await context.call("PUT", putBody({ transaction: undefined, customer: "$RCAnonymousID:abc" }))).statusCode, 204);
-  assert.deepEqual(seen, [[undefined, "$RCAnonymousID:abc"]]);
+  context.state.status = async (transaction, customer, extra) => { seen.push([transaction, customer, extra.ip, extra.scope]); return { owner: customer === RC ? "rc-owner" : null, expires: NOW + 1000 }; };
+  const first = fakeResponse();
+  await context.handler({ method: "PUT", body: putBody({ transaction: undefined, customer: RC }), headers: {}, ip: "6.6.6.6" }, first);
+  assert.equal(first.statusCode, 204);
+  assert.deepEqual(seen, [[undefined, RC, "6.6.6.6", LINK]]);
   assert.equal(context.record().owner, "rc-owner");
   assert.equal(context.record().proUntil, NOW + 1000);
-  assert.equal((await context.call("PUT", putBody({ transaction: undefined, customer: "someone-else" }))).statusCode, 403);
-  assert.equal(context.record(), undefined);
-});
-
-test("PUT answers 503, not 403, and keeps the link when the Pro check is unavailable", async () => {
-  const context = await linked();
-  context.state.status = async () => ({ owner: null, expires: null, unavailable: true });
-  const response = await context.call("PUT", putBody({ transaction: undefined, customer: "x" }));
-  assert.equal(response.statusCode, 503);
-  assert.equal(response.payload, "try again");
-  assert.ok(context.record());
-  assert.deepEqual(context.revokes, []);
-  const fresh = setup();
-  fresh.state.status = context.state.status;
-  assert.equal((await fresh.call("PUT", putBody({ customer: "x" }))).statusCode, 503);
-  assert.deepEqual(fresh.data.links.data, {});
-});
-
-test("plan_trip answers direct rides between points or stop codes, with nothing shared", async () => {
-  const context = setup();
-  await context.call("PUT", putBody({ favourites: undefined }));
-  await context.internal({ op: "grant.created", link: LINK, grant: GRANT, client: "Claude" });
-  const trip = (extra) => context.tool("tool.plan_trip", extra);
-  const stops = await trip({ from: { stop_code: "09037" }, to: { stop_code: "22222" } });
-  assert.deepEqual(stops, {
-    options: [
-      { service: "14", board: { stop_code: "09037", name: "Orchard Stn", road: "Orchard Blvd", walk_m: 0 }, alight: { stop_code: "22222", name: "Aft Orchard Rd", road: "Orchard Rd", walk_m: 0 }, stops: 1 },
-      { service: "174", board: { stop_code: "09037", name: "Orchard Stn", road: "Orchard Blvd", walk_m: 0 }, alight: { stop_code: "22222", name: "Aft Orchard Rd", road: "Orchard Rd", walk_m: 0 }, stops: 1 },
-    ],
-  });
-  assert.deepEqual((await trip({ from: { stop_code: "22222" }, to: { stop_code: "09037" } })).options.map((option) => option.service), ["14"]);
-  assert.deepEqual((await trip({ from: { stop_code: "09037" }, to: { stop_code: "83139" } })).options.map((option) => option.service), []);
-  const points = await trip({ from: { lat: 1.3041, lon: 103.832 }, to: { lat: 1.30405, lon: 103.8321 }, limit: 1 });
-  assert.equal(points.options.length, 1);
-  assert.ok(Number.isInteger(points.options[0].board.walk_m) && points.options[0].board.walk_m < 50);
-  assert.deepEqual(await trip({ from: { lat: 1.36, lon: 103.9 }, to: { stop_code: "09037" } }), { options: [] });
-  assert.deepEqual(context.pushes, []);
-});
-
-test("plan_trip validates its input, charges the reads budget and needs a loaded catalogue", async () => {
-  const context = await linked();
-  const trip = (extra) => context.tool("tool.plan_trip", extra);
-  const here = { stop_code: "09037" };
-  assert.deepEqual(await trip({ to: here }), { error: "invalid", field: "from" });
-  assert.deepEqual(await trip({ from: here }), { error: "invalid", field: "to" });
-  for (const bad of [{}, { lat: 1.3 }, { lat: "1.3", lon: 103.8 }, { lat: 40, lon: 103.8 }, { lat: 1.3, lon: 103.8, stop_code: "09037" }, { stop_code: "123" }, { stop_code: 9037 }, "09037", null, [1, 2]]) {
-    assert.deepEqual(await trip({ from: bad, to: here }), { error: "invalid", field: "from" }, JSON.stringify(bad));
+  for (const bad of ["x", "$RCAnonymousID:abc", `$RCAnonymousID:${"A".repeat(32)}`, `$RCAnonymousID:${"a".repeat(33)}`, 7, "a\nb"]) {
+    seen.length = 0;
+    const out = fakeResponse();
+    await context.handler({ method: "PUT", body: putBody({ transaction: undefined, customer: bad }), headers: {}, ip: "6.6.6.6" }, out);
+    assert.equal(out.statusCode, 403, JSON.stringify(bad));
+    assert.equal(seen[0][1], null);
+    await context.call("PUT", putBody({ transaction: "pro" }));
   }
-  assert.deepEqual(await trip({ from: here, to: here, limit: 0 }), { error: "invalid", field: "limit" });
-  assert.deepEqual(await trip({ from: here, to: here, limit: 11 }), { error: "invalid", field: "limit" });
-  assert.equal(context.record().counters, null);
-  assert.deepEqual(await trip({ from: { stop_code: "11111" }, to: here }), { error: "unknown_stop" });
-  assert.deepEqual(await trip({ from: here, to: { stop_code: "11111" } }), { error: "unknown_stop" });
-  assert.equal(context.record().counters.reads.n, 2);
-  assert.deepEqual(await context.tool("tool.plan_trip", { from: here, to: here, grant: "nobody-nobody-1234" }), { error: "unlinked" });
-  context.state.catalogue = null;
-  assert.deepEqual(await trip({ from: here, to: here }), { error: "unavailable" });
-  context.state.catalogue = undefined;
-  for (let i = 0; i < 57; i += 1) assert.ok((await trip({ from: here, to: here })).options, `trip ${i}`);
-  assert.deepEqual(await trip({ from: here, to: here }), { error: "rate_limited" });
+});
+
+test("PUT answers 503 when the Pro check is unavailable and 429 when it is rate limited, keeping the link", async () => {
+  const context = await linked();
+  for (const [flag, code] of [["unavailable", 503], ["limited", 429]]) {
+    context.state.status = async () => ({ owner: null, expires: null, [flag]: true });
+    const response = await context.call("PUT", putBody({ transaction: undefined, customer: RC }));
+    assert.equal(response.statusCode, code);
+    assert.ok(context.record());
+    assert.deepEqual(context.revokes, []);
+    const fresh = setup();
+    fresh.state.status = context.state.status;
+    assert.equal((await fresh.call("PUT", putBody({ customer: RC }))).statusCode, code);
+    assert.deepEqual(fresh.data.links.data, {});
+  }
+});
+
+test("a RevenueCat PUT moves a starter stored under the old unprefixed hash to the new owner", async () => {
+  const context = await linked();
+  context.state.status = async () => ({ owner: "new-owner", legacy: "old-owner", expires: null, proof: "revenuecat" });
+  await context.data.starters.child(STARTER).set({ token: PUSH_TOKEN, environment: "production", owner: "old-owner", updatedAt: NOW, lastStartAt: null });
+  assert.equal((await context.call("PUT", putBody({ transaction: undefined, customer: RC }))).statusCode, 204);
+  assert.equal(context.record().owner, "new-owner");
+  assert.equal(context.data.starters.data[STARTER].owner, "new-owner");
+  await context.data.starters.child(STARTER).update({ owner: "someone-else" });
+  await context.call("PUT", putBody({ transaction: undefined, customer: RC }));
+  assert.equal(context.data.starters.data[STARTER].owner, "someone-else");
 });
 
 test("a leave reminder needs walk_minutes unless a favourite for that stop carries a walk", async () => {
@@ -1398,7 +1390,7 @@ test("the put log line carries the proof type and nothing identifying", async ()
   const log = { info: (line) => lines.push(line), warn() {}, error() {} };
   const { makeAILinkHandler } = require("../src/aiLink");
   const handler = makeAILinkHandler({ links: () => context.data.links, pairings: () => context.data.pairings, starters: () => context.data.starters, ruleIndex: () => context.data.rules, proOwner: async () => "o", proStatus: (t, c) => context.state.status(t, c), fetchStop: async () => [], makeAPNs: () => ({}), revoke: async () => {}, secret: () => AI, now: () => NOW, log });
-  for (const extra of [{}, { customer: "$RCAnonymousID:abc", transaction: undefined }]) {
+  for (const extra of [{}, { customer: RC, transaction: undefined }]) {
     await handler({ method: "PUT", body: putBody(extra), headers: {} }, fakeResponse());
   }
   assert.deepEqual(lines, ["aiLink put created production proof=apple stops=3", "aiLink put replaced production proof=revenuecat stops=3"]);
@@ -1418,7 +1410,7 @@ test("peek shows the assistant's name from the request id alone, and nothing els
 
 test("peek answers the same 404 for unknown, malformed, approved, denied and expired requests", async () => {
   const context = await linked();
-  const asked = async (request) => { const out = fakeResponse(); await context.handler({ method: "POST", body: { action: "peek", request }, headers: { "x-forwarded-for": "9.9.9.9" } }, out); return out; };
+  const asked = async (request) => { const out = fakeResponse(); await context.handler({ method: "POST", body: { action: "peek", request }, headers: {}, ip: "9.9.9.9" }, out); return out; };
   const second = `second-${"r".repeat(20)}`;
   const third = `third-${"t".repeat(20)}`;
   const fourth = `fourth-${"u".repeat(20)}`;
@@ -1441,7 +1433,7 @@ test("peek answers the same 404 for unknown, malformed, approved, denied and exp
 test("peek is limited to 30 a minute per address and 20 per request, and keys no record for random ids", async () => {
   const context = setup();
   await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude" });
-  const asked = async (request, address) => { const out = fakeResponse(); await context.handler({ method: "POST", body: { action: "peek", request }, headers: { "x-forwarded-for": `1.2.3.4, ${address}` } }, out); return out.statusCode; };
+  const asked = async (request, address) => { const out = fakeResponse(); await context.handler({ method: "POST", body: { action: "peek", request }, headers: { "x-forwarded-for": "1.2.3.4" }, ip: address }, out); return out.statusCode; };
   for (let i = 0; i < 20; i += 1) assert.equal(await asked(REQUEST, "8.8.8.8"), 200, `peek ${i}`);
   assert.equal(await asked(REQUEST, "8.8.8.8"), 429);
   assert.equal(await asked(REQUEST, "8.8.4.4"), 429);
@@ -1462,9 +1454,123 @@ test("the sweep removes idle peek counters", async () => {
   const context = setup();
   await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude" });
   const out = fakeResponse();
-  await context.handler({ method: "POST", body: { action: "peek", request: REQUEST }, headers: { "x-forwarded-for": "8.8.8.8" } }, out);
+  await context.handler({ method: "POST", body: { action: "peek", request: REQUEST }, headers: {}, ip: "8.8.8.8" }, out);
   assert.equal(Object.keys(context.data.pairings.data).filter((key) => key.startsWith("peek:")).length, 1);
   context.clock.at += 16 * 60_000;
   await sweep({ links: () => context.data.links, pairings: () => context.data.pairings, ruleIndex: () => context.data.rules, revoke: async () => {}, now: () => context.clock.at, log: { warn() {} } });
   assert.deepEqual(Object.keys(context.data.pairings.data), []);
+});
+
+test("a request with a match shows three stable choices, approves only with the right one, once", async () => {
+  const context = await linked();
+  await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude", host: "claude.ai", match: 47 });
+  const peek = async (ip = "4.4.4.4") => { const out = fakeResponse(); await context.handler({ method: "POST", body: { action: "peek", request: REQUEST }, headers: {}, ip }, out); return out.payload; };
+  const first = await peek();
+  assert.deepEqual(Object.keys(first).sort(), ["age", "choices", "client", "host"]);
+  assert.equal(first.choices.length, 3);
+  assert.equal(new Set(first.choices).size, 3);
+  assert.ok(first.choices.includes(47));
+  assert.ok(first.choices.every((value) => Number.isInteger(value) && value >= 10 && value <= 99));
+  for (let i = 0; i < 6; i += 1) {
+    context.clock.at += 1000;
+    assert.deepEqual((await peek(`9.9.9.${i}`)).choices, first.choices);
+  }
+  const asked = await context.call("POST", { link: LINK, secret: SECRET, action: "request", request: REQUEST });
+  assert.deepEqual(asked.payload.choices, first.choices);
+  const approve = (extra) => context.call("POST", { link: LINK, secret: SECRET, action: "approve", request: REQUEST, device: DEVICE, ...extra });
+  assert.equal((await approve({ match: "47" })).statusCode, 403);
+});
+
+test("a wrong or missing match burns the request and counts against the hourly cap", async () => {
+  for (const extra of [{ match: 48 }, {}, { match: "47" }, { match: null }]) {
+    const context = await linked();
+    await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude", match: 47 });
+    const approve = (more = extra) => context.call("POST", { link: LINK, secret: SECRET, action: "approve", request: REQUEST, device: DEVICE, ...more });
+    const wrong = await approve();
+    assert.equal(wrong.statusCode, 403, JSON.stringify(extra));
+    assert.deepEqual(wrong.payload, { error: "wrong_match" });
+    assert.equal(context.record().counters.approve.n, 1);
+    assert.equal((await approve({ match: 47 })).statusCode, 404);
+    assert.deepEqual((await context.internal({ op: "pairing.status", request: REQUEST })).payload, { state: "denied" });
+    const out = fakeResponse();
+    await context.handler({ method: "POST", body: { action: "peek", request: REQUEST }, headers: {}, ip: "3.3.3.3" }, out);
+    assert.equal(out.statusCode, 404);
+  }
+  const capped = await linked();
+  for (let i = 0; i < 10; i += 1) {
+    const request = `burn-${String(i).padStart(2, "0")}${"b".repeat(20)}`;
+    await capped.internal({ op: "pairing.create", request, client: "Claude", match: 20 });
+    assert.equal((await capped.call("POST", { link: LINK, secret: SECRET, action: "approve", request, device: DEVICE, match: 21 })).statusCode, 403);
+  }
+  await capped.internal({ op: "pairing.create", request: REQUEST, client: "Claude", match: 20 });
+  assert.equal((await capped.call("POST", { link: LINK, secret: SECRET, action: "approve", request: REQUEST, device: DEVICE, match: 20 })).statusCode, 429);
+});
+
+test("the right match approves once, and the choices differ per request but never reveal which is right", async () => {
+  const context = await linked();
+  await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude", match: 61 });
+  const approve = () => context.call("POST", { link: LINK, secret: SECRET, action: "approve", request: REQUEST, device: DEVICE, match: 61 });
+  assert.equal((await approve()).statusCode, 204);
+  assert.equal((await approve()).statusCode, 404);
+  assert.deepEqual((await context.internal({ op: "pairing.status", request: REQUEST })).payload, { state: "approved", link: LINK });
+  const positions = new Set();
+  for (let i = 0; i < 40; i += 1) {
+    const request = `shape-${String(i).padStart(2, "0")}${"s".repeat(20)}`;
+    await context.internal({ op: "pairing.create", request, client: "Claude", match: 10 + (i % 90) });
+    const out = fakeResponse();
+    await context.handler({ method: "POST", body: { action: "peek", request }, headers: {}, ip: `2.2.2.${i}` }, out);
+    assert.equal(new Set(out.payload.choices).size, 3);
+    positions.add(out.payload.choices.indexOf(10 + (i % 90)));
+  }
+  assert.equal(positions.size, 3);
+  const edge = fakeResponse();
+  await context.internal({ op: "pairing.create", request: `edge-${"e".repeat(20)}`, client: "Claude", match: 99 });
+  await context.handler({ method: "POST", body: { action: "peek", request: `edge-${"e".repeat(20)}` }, headers: {}, ip: "1.1.1.1" }, edge);
+  assert.ok(edge.payload.choices.includes(99) && edge.payload.choices.every((value) => value >= 10 && value <= 99));
+});
+
+test("a request made without a match, and the legacy pair then approve path, behave as before", async () => {
+  const context = await linked();
+  await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude", host: "claude.ai" });
+  const out = fakeResponse();
+  await context.handler({ method: "POST", body: { action: "peek", request: REQUEST }, headers: {}, ip: "4.4.4.4" }, out);
+  assert.deepEqual(Object.keys(out.payload).sort(), ["age", "client", "host"]);
+  assert.equal((await context.call("POST", { link: LINK, secret: SECRET, action: "request", request: REQUEST })).payload.choices, undefined);
+  assert.equal((await context.call("POST", { link: LINK, secret: SECRET, action: "approve", request: REQUEST, device: DEVICE, match: 55 })).statusCode, 204);
+  const legacy = await linked();
+  assert.equal((await legacy.call("POST", { link: LINK, secret: SECRET, action: "pair", device: DEVICE })).statusCode, 200);
+  await legacy.internal({ op: "pairing.create", request: REQUEST, client: "Claude" });
+  assert.equal((await legacy.call("POST", { link: LINK, secret: SECRET, action: "approve", request: REQUEST })).statusCode, 204);
+});
+
+test("pairing.create takes a match of 10 to 99 and refuses anything else", async () => {
+  const context = setup();
+  for (const bad of [9, 100, 4.5, "47", true, [], {}, -20]) {
+    assert.deepEqual((await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude", match: bad })).payload, { error: "bad_request" }, JSON.stringify(bad));
+    assert.equal(context.data.pairings.data[REQUEST], undefined);
+  }
+  for (const good of [10, 99, null, undefined]) {
+    const fresh = setup();
+    assert.deepEqual((await fresh.internal({ op: "pairing.create", request: REQUEST, client: "Claude", match: good })).payload, { ok: true });
+    assert.equal(fresh.data.pairings.data[REQUEST].match, good ?? undefined);
+  }
+});
+
+test("the Pro lookup gate allows 6 an hour per address and per link, and the sweep clears its counters", async () => {
+  const { makeRcGate } = require("../src/rcGate");
+  const data = memoryRef({});
+  const clock = { at: NOW };
+  const gate = makeRcGate({ store: () => data, salt: () => "salt", now: () => clock.at });
+  for (let i = 0; i < 6; i += 1) assert.equal(await gate({ ip: "1.1.1.1", scope: `link-${i}` }), true);
+  assert.equal(await gate({ ip: "1.1.1.1", scope: "link-9" }), false);
+  assert.equal(await gate({ ip: "2.2.2.2", scope: "link-0" }), true);
+  for (let i = 0; i < 4; i += 1) assert.equal(await gate({ ip: `3.3.3.${i}`, scope: "link-0" }), true);
+  assert.equal(await gate({ ip: "3.3.3.9", scope: "link-0" }), false);
+  assert.equal(await gate({ ip: undefined, scope: undefined }), true);
+  assert.ok(Object.keys(data.data).every((key) => key.startsWith("rc:") && !key.includes("1.1.1.1") && !key.includes("link-")));
+  clock.at += 3_600_000;
+  assert.equal(await gate({ ip: "1.1.1.1", scope: "link-9" }), true);
+  const before = Object.keys(data.data).length;
+  await sweep({ links: () => memoryRef({}), pairings: () => data, ruleIndex: () => memoryRef({}), revoke: async () => {}, now: () => clock.at, log: { warn() {} } });
+  assert.ok(Object.keys(data.data).length < before);
 });

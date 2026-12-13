@@ -4,6 +4,7 @@ const { startBus, STARTER_LIFETIME } = require("./watchStart");
 const { isGone } = require("./apns");
 const { ALERT_TOKEN } = require("./alertFields");
 const { findStops, planTrip } = require("./aiStops");
+const { validCustomer } = require("./entitlement");
 const { coordinate } = require("./geo");
 
 const LINK = /^[A-Za-z0-9-]{32,64}$/;
@@ -13,7 +14,6 @@ const GRANT = /^[A-Za-z0-9_-]{1,128}$/;
 const DEVICE = /^[A-Za-z0-9_-]{16,64}$/;
 const RULE_ID = /^[A-Za-z0-9_-]{1,32}$/;
 const STOP = /^\d{5}$/;
-const CUSTOMER = /^[\x20-\x7e]{1,120}$/;
 const SERVICE = /^[0-9A-Za-z]{1,5}$/;
 const TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const CONTROL = /[\u0000-\u001f\u007f]/;
@@ -371,11 +371,11 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     return alive(record, at) && match ? { record } : { missing: true };
   }
 
-  async function put(body, response, at) {
+  async function put(body, response, at, ip) {
     const { link, secret: given, alertToken, environment, transaction, customer, starter, allow, device, takeover } = body;
     const favourites = body.favourites === undefined && body.shared != null ? favouritesFrom(body.shared) ?? { folders: [] } : favouritesFrom(body.favourites);
     const valid = LINK.test(link ?? "") && validSecret(given) && ALERT_TOKEN.test(alertToken ?? "") && ENVIRONMENTS.includes(environment)
-      && DEVICE.test(device ?? "") && (customer == null || (typeof customer === "string" && CUSTOMER.test(customer))) && (takeover == null || typeof takeover === "boolean") && (starter == null || STARTER.test(starter)) && typeof allow?.alerts === "boolean" && typeof allow?.live === "boolean" && favourites;
+      && DEVICE.test(device ?? "") && (takeover == null || typeof takeover === "boolean") && (starter == null || STARTER.test(starter)) && typeof allow?.alerts === "boolean" && typeof allow?.live === "boolean" && favourites;
     if (!valid) return response.status(400).send("bad link");
 
     let existing = (await links().child(link).get()).val();
@@ -392,7 +392,8 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     if (current && !same(sha(given), current.secretHash)) return response.status(404).send("not found");
     if (current?.device && !same(device, current.device) && takeover !== true) return response.status(409).json({ error: "other_device" });
 
-    const check = emulated ? { owner: null, expires: null } : proStatus ? await proStatus(transaction, customer ?? null) : { owner: await proOwner(transaction), expires: null };
+    const check = emulated ? { owner: null, expires: null } : proStatus ? await proStatus(transaction, validCustomer(customer) ? customer : null, { ip, scope: link }) : { owner: await proOwner(transaction), expires: null };
+    if (check.limited) return response.status(429).send("slow down");
     if (check.unavailable) return response.status(503).send("try again");
     const owner = check.owner;
     if (!emulated && !owner) {
@@ -436,6 +437,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     if (outcome === "denied") return response.status(404).send("not found");
     if (outcome === "busy") return response.status(503).send("try again");
     if (outcome === "other") return response.status(409).json({ error: "other_device" });
+    if (check.legacy && starter) await starters().child(starter).transaction((entry) => (entry === null ? null : entry.owner === check.legacy ? { ...entry, owner } : undefined));
     log.info?.(`aiLink put ${outcome} ${environment} proof=${emulated ? "emulated" : check.proof ?? "apple"} stops=${favourites.folders.reduce((total, folder) => total + folder.stops.length, 0)}`);
     return response.status(204).end();
   }
@@ -474,9 +476,24 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     return { code: `${code.slice(0, 4)}-${code.slice(4)}`, expires: at + PAIR_WINDOW };
   }
 
+  function choicesFor(id, match) {
+    const digest = crypto.createHmac("sha256", String(secret() ?? "")).update(`choices.${id}`).digest();
+    const taken = new Set([match]);
+    const decoys = [];
+    for (let i = 0; decoys.length < 2; i += 1) {
+      let value = 10 + ((digest[i * 2] << 8) | digest[i * 2 + 1]) % 90;
+      while (taken.has(value)) value = 10 + ((value - 10 + 1) % 90);
+      taken.add(value);
+      decoys.push(value);
+    }
+    const slot = digest[8] % 3;
+    const list = [...decoys];
+    list.splice(slot, 0, match);
+    return list;
+  }
+
   async function peek(request, body, response, at) {
-    const forwarded = String(request.headers?.["x-forwarded-for"] ?? "").split(",").map((part) => part.trim()).filter(Boolean);
-    const address = forwarded.at(-1) ?? request.ip ?? "unknown";
+    const address = request.ip ?? "unknown";
     const key = `${PEEK_KEY}${sha(`${secret() ?? ""}|${address}`).slice(0, 32)}`;
     const bucket = Math.floor(at / 60_000);
     let allowed = false;
@@ -508,12 +525,12 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     });
     if (limited) return response.status(429).send("slow down");
     if (!shown) return response.status(404).send("not found");
-    return response.json({ client: shown.client, host: shown.host ?? null, age: Math.floor((at - shown.createdAt) / 1000) });
+    return response.json({ client: shown.client, host: shown.host ?? null, age: Math.floor((at - shown.createdAt) / 1000), ...(Number.isInteger(shown.match) ? { choices: choicesFor(id, shown.match) } : {}) });
   }
 
   async function app(request, response) {
     const at = now();
-    if (request.method === "PUT") return put(request.body ?? {}, response, at);
+    if (request.method === "PUT") return put(request.body ?? {}, response, at, request.ip);
     if (request.method !== "POST" && request.method !== "DELETE") return response.status(405).end();
     const body = request.body ?? {};
     if (request.method === "POST" && body.action === "peek") return peek(request, body, response, at);
@@ -550,6 +567,10 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
         return counters ? { out: true, record: { ...current, counters } } : { out: null };
       });
       if (!allowed) return response.status(429).send("slow down");
+      if (Number.isInteger(waiting.match) && body.match !== waiting.match) {
+        await pairings().child(pending).transaction((entry) => (entry === null ? null : entry.state === "pending" ? { ...entry, state: "denied" } : undefined));
+        return response.status(403).json({ error: "wrong_match" });
+      }
       if (windowOpen) await closeWindow(link, at);
       let outcome = 404;
       await pairings().child(pending).transaction((entry) => {
@@ -565,7 +586,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
       if (!REQUEST.test(pending ?? "")) return response.status(400).send("bad request");
       const entry = (await pairings().child(pending).get()).val();
       if (entry?.state !== "pending" || at - entry.createdAt >= PAIR_WINDOW) return response.status(404).send("not found");
-      return response.json({ client: entry.client, host: entry.host ?? null, age: Math.floor((at - entry.createdAt) / 1000) });
+      return response.json({ client: entry.client, host: entry.host ?? null, age: Math.floor((at - entry.createdAt) / 1000), ...(Number.isInteger(entry.match) ? { choices: choicesFor(pending, entry.match) } : {}) });
     }
     if (action === "status") {
       const { pairing } = found.record;
@@ -595,7 +616,9 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     if (!REQUEST.test(body.request ?? "")) return { error: "bad_request" };
     const client = clientName(body.client);
     const host = hostName(body.host);
-    await pairings().child(body.request).transaction((entry) => (entry && at - entry.createdAt < PAIR_WINDOW ? undefined : { client, host, createdAt: at, state: "pending", tries: 0 }));
+    const matched = body.match !== undefined && body.match !== null;
+    if (matched && !(Number.isInteger(body.match) && body.match >= 10 && body.match <= 99)) return { error: "bad_request" };
+    await pairings().child(body.request).transaction((entry) => (entry && at - entry.createdAt < PAIR_WINDOW ? undefined : { client, host, createdAt: at, state: "pending", tries: 0, ...(matched ? { match: body.match } : {}) }));
     return { ok: true };
   }
 
@@ -691,11 +714,20 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
 
   async function locate(body, at, withService) {
     const map = await loadStops();
-    const stop = map?.get(body.stop_code) ?? null;
-    const fail = !map ? "unavailable" : !stop ? "unknown_stop" : withService && !stop.services.includes(body.service) ? "unknown_service" : null;
-    if (!fail) return { stop };
-    const record = (await links().child(body.link).get()).val();
-    return known(record, body.grant, at) ? { fail } : { unlinked: true };
+    let stop = map?.get(body.stop_code) ?? null;
+    const viaBoard = !map || map.servicesKnown === false;
+    let fail = map && !stop ? "unknown_stop" : !viaBoard && withService && !stop.services.includes(body.service) ? "unknown_service" : null;
+    if (fail || viaBoard) {
+      const record = (await links().child(body.link).get()).val();
+      if (!known(record, body.grant, at)) return { unlinked: true };
+    }
+    if (!fail && viaBoard) {
+      const fetched = await board(body.stop_code);
+      const names = fetched ? fetched.services.map((service) => service.ServiceNo) : [];
+      fail = !fetched ? "unavailable" : !stop && !names.length ? "unknown_stop" : withService && !names.includes(body.service) ? "unknown_service" : null;
+      stop = { code: body.stop_code, name: stop?.name ?? body.stop_code, road: stop?.road ?? "", services: names };
+    }
+    return fail ? { fail } : { stop };
   }
 
   const listFavourites = (body, at) => readCharge(body.link, body.grant, at, (record) => {
@@ -722,7 +754,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     const out = await readCharge(body.link, body.grant, at, () => ({ ok: true }));
     if (!out.ok) return out;
     const map = await loadStops();
-    if (!map) return { error: "unavailable" };
+    if (!map || map.servicesKnown === false) return { error: "unavailable" };
     return planTrip(map, { from, to, limit });
   }
 
@@ -737,7 +769,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     const out = await readCharge(body.link, body.grant, at, () => ({ ok: true }));
     if (!out.ok) return out;
     const map = await loadStops();
-    if (!map) return { error: "unavailable" };
+    if (!map || map.servicesKnown === false) return { error: "unavailable" };
     return { stops: findStops(map, { query, near, limit }) };
   }
 

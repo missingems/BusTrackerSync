@@ -4,7 +4,7 @@ const { isDeadToken } = require("./apns");
 const STARTER = /^[A-Za-z0-9-]{32,64}$/;
 const TOKEN = /^[0-9a-f]{32,512}$/;
 const STOP = /^\d{5}$/;
-const CUSTOMER = /^[\x20-\x7e]{1,120}$/;
+const CUSTOMER = /^\$RCAnonymousID:[0-9a-f]{32}$/;
 const SERVICE = /^[0-9A-Za-z]{1,5}$/;
 const OPERATOR = /^[A-Za-z]{2,6}$/;
 const ATTRIBUTES_TYPE = "BusActivityAttributes";
@@ -51,12 +51,12 @@ function makeStartHandler({ starters, owners, activities, proOwner, proStatus, f
     if (request.method === "PUT") {
       const { token, environment, transaction, customer } = body;
       if (!TOKEN.test(token ?? "") || !["sandbox", "production"].includes(environment)) return response.status(400).send("bad registration");
-      if (customer != null && !(typeof customer === "string" && CUSTOMER.test(customer))) return response.status(400).send("bad registration");
       let owner;
       if (emulated) {
         owner = null;
-      } else if (customer != null && proStatus) {
-        const check = await proStatus(transaction, customer);
+      } else if (typeof customer === "string" && CUSTOMER.test(customer) && proStatus) {
+        const check = await proStatus(transaction, customer, { ip: request.ip, scope: starter });
+        if (check.limited) return response.status(429).send("slow down");
         if (check.unavailable) return response.status(503).send("try again");
         owner = check.owner;
       } else {
