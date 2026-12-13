@@ -474,3 +474,50 @@ test("the single-bus arrival alert fires for the soonest bus of a service listed
   assert.equal(alerts[0].payload.arrival.eta, Math.round((now + 30_000) / 1000));
   assert.equal(alerts[0].payload.arrival.operator, "GAS");
 });
+
+test("end conditions still fire while LTA is down, without any arrival data", async () => {
+  const stopRegistration = (extra = {}) => ({ kind: "stop", token: "cd".repeat(32), stopCode: "83139", environment: "sandbox", expires: now + 600_000, createdAt: now - 60_000, ...extra });
+  const ref = memoryRef({
+    old: registration({ createdAt: now - 31 * 60_000, last: { arrival: now + 120_000, following: null, load: "SEA", vehicle: "SD" } }),
+    replaced: registration({ replaced: true }),
+    gone: registration({ tracked: now - 11 * 60_000 }),
+    live: registration({ tracked: now + 120_000 }),
+    stopOld: stopRegistration({ expires: now - 1_000, last: { x: { service: "15", time: now + 60_000 } } }),
+    stopLive: stopRegistration(),
+  });
+  const pushes = [];
+  const stats = await pollRound({
+    ref,
+    accountKey: "k",
+    apns: { send: async (push) => { pushes.push(push); return { status: 200 }; } },
+    fetcher: async () => { throw new Error("LTA 503 for 83139"); },
+    now: () => now,
+    log: {},
+  });
+  assert.equal(stats.ltaErrors, 1);
+  assert.equal(stats.ends, 4);
+  assert.deepEqual(Object.keys(ref.data).sort(), ["live", "stopLive"]);
+  assert.equal(pushes.length, 4);
+  for (const push of pushes) {
+    assert.equal(push.payload.aps.event, "end");
+    assert.equal(push.payload.aps["dismissal-date"], now / 1000);
+  }
+  const busEnds = pushes.filter((push) => push.payload.aps["content-state"].since !== undefined);
+  assert.equal(busEnds.length, 3);
+  for (const push of busEnds) {
+    assert.deepEqual(Object.keys(push.payload.aps["content-state"]).sort(), ["hasArrived", "since"]);
+    assert.equal(push.payload.aps["content-state"].hasArrived, false);
+  }
+  const stopEnd = pushes.find((push) => push.payload.aps["content-state"].arrivals);
+  assert.deepEqual(stopEnd.payload.aps["content-state"], { arrivals: [] });
+});
+
+test("a failed end push during an LTA outage is retried and then given up", async () => {
+  const ref = memoryRef({ a: registration({ createdAt: now - 31 * 60_000 }) });
+  const options = { ref, accountKey: "k", apns: { send: async () => ({ status: 503, reason: "ServiceUnavailable" }) }, fetcher: async () => { throw new Error("down"); }, now: () => now, log: {} };
+  await pollRound(options);
+  assert.equal(ref.data.a.endAttempts, 1);
+  await pollRound(options);
+  await pollRound(options);
+  assert.deepEqual(ref.data, {});
+});

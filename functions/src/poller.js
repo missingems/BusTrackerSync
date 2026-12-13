@@ -1,4 +1,4 @@
-const { next, nextStop, arrivalAlert, stopArrivalAlert, mergedService } = require("./state");
+const { next, nextStop, arrivalAlert, stopArrivalAlert, mergedService, endedWithoutData } = require("./state");
 const { payloadFor, arrivalPayload, arrivalHeaders, stopArrivalPayload, stopArrivalHeaders, isGone } = require("./apns");
 
 const LTA_URL = "https://datamall2.mytransport.sg/ltaodataservice/v3/BusArrival";
@@ -170,7 +170,7 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
   const waited = (entries) => Math.min(...entries.map(([, registration]) => registration.lastPushAt ?? 0));
   const stops = Object.entries(byStop).sort(([, a], [, b]) => waited(a) - waited(b));
   await inPool(stops, LTA_CONCURRENCY, async ([stopCode, entries]) => {
-    let services;
+    let services = null;
     try {
       services = await fetcher(stopCode, accountKey);
       stats.stops += 1;
@@ -178,15 +178,16 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
       stats.ltaErrors += 1;
       log.warn?.(error.message);
       due(started);
-      return;
     }
 
     await Promise.all(entries.map(async ([id, registration]) => {
-      stats.activities += 1;
       const at = now();
       const stop = registration.kind === "stop";
-      const service = stop ? null : mergedService(services, registration.service);
-      const result = stop ? nextStop(registration, services, at) : next(registration, service, at);
+      const outage = endedWithoutData(registration, at);
+      if (services === null && !outage) return;
+      stats.activities += 1;
+      const service = stop || services === null ? null : mergedService(services, registration.service);
+      const result = services === null ? outage : stop ? nextStop(registration, services, at) : next(registration, service, at);
       const fire = !stop && result.action !== "end" ? await commitArrivalAlert({ ref, id, registration, service, at, stats, log }) : null;
       const stopFire = stop && result.action !== "end" ? await commitStopArrivalAlert({ ref, id, registration, services, at, stats, log }) : null;
       if ((fire || stopFire) && result.action === "none" && at - (registration.lastPushAt ?? 0) >= PROBE_AFTER) result.action = "update";

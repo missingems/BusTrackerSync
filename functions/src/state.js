@@ -108,10 +108,31 @@ function arrivedEnd(registration, now) {
   };
 }
 
-function next(registration, service, now) {
-  const { tracked, since, createdAt } = registration;
+function busOver(registration, now) {
+  return registration.replaced || now - registration.createdAt > MAX_LIFETIME || registration.tracked < now - 10 * 60_000;
+}
 
-  if (registration.replaced || now - createdAt > MAX_LIFETIME || tracked < now - 10 * 60_000) {
+function stopOver(registration, now) {
+  return registration.replaced || now >= registration.expires || now - registration.createdAt > MAX_LIFETIME;
+}
+
+function endedWithoutData(registration, now) {
+  if (registration.kind === "stop") {
+    return stopOver(registration, now) ? { action: "end", contentState: stopState([]), dismissalDate: now } : null;
+  }
+  if (!busOver(registration, now)) return null;
+  return {
+    action: "end",
+    tracked: registration.tracked,
+    contentState: contentState({ since: registration.since, hasArrived: false }),
+    dismissalDate: now,
+  };
+}
+
+function next(registration, service, now) {
+  const { tracked, since } = registration;
+
+  if (busOver(registration, now)) {
     const last = registration.last ?? {};
     return {
       action: "end",
@@ -307,9 +328,9 @@ function storedArrivals(last) {
 }
 
 function nextStop(registration, services, now) {
-  const { createdAt, expires, lastPushAt } = registration;
+  const { lastPushAt } = registration;
   const last = registration.last != null ? storedArrivals(registration.last) : lastPushAt != null ? [] : null;
-  if (registration.replaced || now >= expires || now - createdAt > MAX_LIFETIME) {
+  if (stopOver(registration, now)) {
     return { action: "end", contentState: stopState(last ?? []), dismissalDate: now };
   }
 
@@ -482,4 +503,4 @@ function stopArrivalAlert(registration, services, now) {
   return { stopAlerts, fire, changed };
 }
 
-module.exports = { arrivals, mergedService, BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, stopArrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, STOP_ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
+module.exports = { arrivals, mergedService, endedWithoutData, BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, stopArrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, STOP_ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
