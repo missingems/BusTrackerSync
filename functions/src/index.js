@@ -6,7 +6,7 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { defineSecret, defineString, defineInt } = require("firebase-functions/params");
 const { APNs, RecordingAPNs } = require("./apns");
 const { pollFor, pollRound, fetchStop } = require("./poller");
-const { proOwner, proCheck } = require("./entitlement");
+const { proOwner, proCheck, proStatus } = require("./entitlement");
 const { claim } = require("./owners");
 const { makeOpsHandler } = require("./ops");
 const { recordRun } = require("./stats");
@@ -14,6 +14,7 @@ const { makeSubscriptionHandler, fetchServiceAlerts, tick } = require("./service
 const { fetchForecast, refreshForecasts, makeForecastHandler } = require("./crowdForecast");
 const { makeStartHandler } = require("./watchStart");
 const { makeAILinkHandler, makeRevoke, sweep } = require("./aiLink");
+const { makeCatalogue, fetchBusStops } = require("./aiStops");
 const { pollAIRules } = require("./aiRules");
 const { alertFields, stopAlertFields } = require("./alertFields");
 
@@ -31,6 +32,14 @@ const OPS_ORIGINS = defineString("OPS_ORIGINS", { default: "https://missingems.g
 const AI_LINK_SECRET = defineSecret("AI_LINK_SECRET");
 const AI_WORKER_URL = defineString("AI_WORKER_URL", { default: "" });
 const AI_REMINDERS = defineString("AI_REMINDERS", { default: "off" });
+const REVENUECAT_SECRET = process.env.AI_REVENUECAT === "on" ? defineSecret("REVENUECAT_SECRET") : null;
+const revenueCatKey = () => {
+  try {
+    return REVENUECAT_SECRET?.value() ?? "";
+  } catch {
+    return "";
+  }
+};
 
 const emulated = process.env.FUNCTIONS_EMULATOR === "true";
 const activities = () => getDatabase().ref("liveActivities");
@@ -43,6 +52,11 @@ const starters = () => getDatabase().ref("liveActivityStarters");
 const aiLinks = () => getDatabase().ref("aiLinks");
 const aiPairing = () => getDatabase().ref("aiPairing");
 const aiRules = () => getDatabase().ref("aiRules");
+const aiStops = makeCatalogue({
+  store: () => getDatabase().ref("aiStops"),
+  sequences: () => getDatabase().ref("serviceStops"),
+  fetchStops: () => fetchBusStops(LTA_ACCOUNT_KEY.value()),
+});
 
 async function record(rounds, started, error) {
   try {
@@ -226,12 +240,13 @@ if (emulated) {
 }
 
 exports.liveActivityStart = onRequest(
-  { region: REGION, maxInstances: 5, secrets: [LTA_ACCOUNT_KEY, APNS_KEY] },
+  { region: REGION, maxInstances: 5, secrets: [LTA_ACCOUNT_KEY, APNS_KEY, ...(REVENUECAT_SECRET ? [REVENUECAT_SECRET] : [])] },
   makeStartHandler({
     starters,
     owners,
     activities,
     proOwner,
+    proStatus: (transaction, customer) => proStatus({ transaction, customer, secret: revenueCatKey() }),
     fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
     makeAPNs: () => makeAPNs(),
     emulated,
@@ -241,16 +256,14 @@ exports.liveActivityStart = onRequest(
 const aiRevoke = makeRevoke({ url: () => AI_WORKER_URL.value(), secret: () => AI_LINK_SECRET.value() });
 
 exports.aiLink = onRequest(
-  { region: REGION, maxInstances: 10, secrets: [LTA_ACCOUNT_KEY, APNS_KEY, AI_LINK_SECRET] },
+  { region: REGION, maxInstances: 10, secrets: [LTA_ACCOUNT_KEY, APNS_KEY, AI_LINK_SECRET, ...(REVENUECAT_SECRET ? [REVENUECAT_SECRET] : [])] },
   makeAILinkHandler({
     links: aiLinks,
     pairings: aiPairing,
     starters,
     proOwner,
-    proStatus: async (transaction) => {
-      const check = await proCheck(transaction);
-      return { owner: check.owner, expires: check.expires ?? null };
-    },
+    proStatus: (transaction, customer) => proStatus({ transaction, customer, secret: revenueCatKey() }),
+    stops: aiStops,
     ruleIndex: aiRules,
     fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
     makeAPNs: () => makeAPNs(),

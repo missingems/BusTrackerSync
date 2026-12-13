@@ -3,6 +3,8 @@ const { arrivals } = require("./state");
 const { startBus, STARTER_LIFETIME } = require("./watchStart");
 const { isGone } = require("./apns");
 const { ALERT_TOKEN } = require("./alertFields");
+const { findStops } = require("./aiStops");
+const { coordinate } = require("./geo");
 
 const LINK = /^[A-Za-z0-9-]{32,64}$/;
 const STARTER = /^[A-Za-z0-9-]{32,64}$/;
@@ -11,6 +13,7 @@ const GRANT = /^[A-Za-z0-9_-]{1,128}$/;
 const DEVICE = /^[A-Za-z0-9_-]{16,64}$/;
 const RULE_ID = /^[A-Za-z0-9_-]{1,32}$/;
 const STOP = /^\d{5}$/;
+const CUSTOMER = /^[\x20-\x7e]{1,120}$/;
 const SERVICE = /^[0-9A-Za-z]{1,5}$/;
 const TIME = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const CONTROL = /[\u0000-\u001f\u007f]/;
@@ -48,6 +51,8 @@ const DAY = 86_400_000;
 const SINGAPORE = 8 * HOUR;
 const LIMITS = { reads: 60, nobus: 12, alert: 8, live: 6, rules: 20 };
 const HOURLY = ["reads", "nobus"];
+const MAX_FIND = 10;
+const MAX_QUERY = 60;
 const LOADS = { SEA: "seats", SDA: "standing", LSD: "full" };
 const TYPES = { SD: "single", DD: "double", BD: "bendy" };
 const UNLINKED = { error: "unlinked" };
@@ -101,8 +106,9 @@ function walkValue(value) {
 }
 
 function favouritesFrom(input) {
-  const folders = input?.folders;
-  if (!Array.isArray(folders) || folders.length > MAX_FOLDERS) return null;
+  if (input == null) return { folders: [] };
+  const folders = input.folders ?? [];
+  if (typeof input !== "object" || !Array.isArray(folders) || folders.length > MAX_FOLDERS) return null;
   let total = 0;
   const result = [];
   for (const folder of folders) {
@@ -288,7 +294,7 @@ function describeDays(days) {
 
 const minutesOf = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
 
-function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, makeAPNs, revoke, secret, ruleIndex, proStatus, reminders = () => false, emulated = false, now = () => Date.now(), log = console, ids = () => crypto.randomBytes(8).toString("hex") }) {
+function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadStops = async () => null, fetchStop, makeAPNs, revoke, secret, ruleIndex, proStatus, reminders = () => false, emulated = false, now = () => Date.now(), log = console, ids = () => crypto.randomBytes(8).toString("hex") }) {
   const unindex = (list) => dropIndex(ruleIndex, list);
   const boards = new Map();
 
@@ -363,10 +369,10 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
   }
 
   async function put(body, response, at) {
-    const { link, secret: given, alertToken, environment, transaction, starter, allow, device, takeover } = body;
+    const { link, secret: given, alertToken, environment, transaction, customer, starter, allow, device, takeover } = body;
     const favourites = favouritesFrom(body.favourites);
     const valid = LINK.test(link ?? "") && validSecret(given) && ALERT_TOKEN.test(alertToken ?? "") && ENVIRONMENTS.includes(environment)
-      && DEVICE.test(device ?? "") && (takeover == null || typeof takeover === "boolean") && (starter == null || STARTER.test(starter)) && typeof allow?.alerts === "boolean" && typeof allow?.live === "boolean" && favourites;
+      && DEVICE.test(device ?? "") && (customer == null || (typeof customer === "string" && CUSTOMER.test(customer))) && (takeover == null || typeof takeover === "boolean") && (starter == null || STARTER.test(starter)) && typeof allow?.alerts === "boolean" && typeof allow?.live === "boolean" && favourites;
     if (!valid) return response.status(400).send("bad link");
 
     let existing = (await links().child(link).get()).val();
@@ -383,7 +389,8 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
     if (current && !same(sha(given), current.secretHash)) return response.status(404).send("not found");
     if (current?.device && !same(device, current.device) && takeover !== true) return response.status(409).json({ error: "other_device" });
 
-    const check = emulated ? { owner: null, expires: null } : proStatus ? await proStatus(transaction) : { owner: await proOwner(transaction), expires: null };
+    const check = emulated ? { owner: null, expires: null } : proStatus ? await proStatus(transaction, customer ?? null) : { owner: await proOwner(transaction), expires: null };
+    if (check.unavailable) return response.status(503).send("try again");
     const owner = check.owner;
     if (!emulated && !owner) {
       if (current) await discard(link);
@@ -391,10 +398,8 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
     }
 
     let outcome = "denied";
-    let dropped = [];
     await links().child(link).transaction((record) => {
       outcome = "denied";
-      dropped = [];
       const base = alive(record, at) ? record : null;
       if (record?.revoking) {
         outcome = "busy";
@@ -415,7 +420,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
         proUntil: check.expires ?? null,
         starter: starter ?? null,
         allow: { alerts: allow.alerts, live: allow.live },
-        favourites,
+        favourites: favourites.folders.length ? favourites : null,
         clients: base?.clients ?? null,
         counters: base?.counters ?? null,
         pairing: base?.pairing ?? null,
@@ -423,15 +428,12 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
         keepAt: at,
         updatedAt: at,
       };
-      const rules = Object.fromEntries(Object.entries(base?.rules ?? {}).filter(([, rule]) => shared(next, rule.stopCode, rule.service)));
-      dropped = Object.keys(record?.rules ?? {}).filter((id) => !(id in rules));
-      return { ...next, rules: Object.keys(rules).length ? rules : null };
+      return { ...next, rules: base?.rules ?? null };
     });
     if (outcome === "denied") return response.status(404).send("not found");
     if (outcome === "busy") return response.status(503).send("try again");
     if (outcome === "other") return response.status(409).json({ error: "other_device" });
-    await unindex(dropped);
-    log.info?.(`aiLink put ${outcome} ${environment} stops=${stops({ favourites }).length}`);
+    log.info?.(`aiLink put ${outcome} ${environment} stops=${favourites.folders.reduce((total, folder) => total + folder.stops.length, 0)}`);
     return response.status(204).end();
   }
 
@@ -638,41 +640,64 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
     });
   }
 
-  const listFavourites = (body, at) => readCharge(body.link, body.grant, at, (record) => ({
-    folders: (record.favourites?.folders ?? []).map((folder) => ({
+  async function locate(body, at, withService) {
+    const map = await loadStops();
+    const stop = map?.get(body.stop_code) ?? null;
+    const fail = !map ? "unavailable" : !stop ? "unknown_stop" : withService && !stop.services.includes(body.service) ? "unknown_service" : null;
+    if (!fail) return { stop };
+    const record = (await links().child(body.link).get()).val();
+    return known(record, body.grant, at) ? { fail } : { unlinked: true };
+  }
+
+  const listFavourites = (body, at) => readCharge(body.link, body.grant, at, (record) => {
+    const folders = (record.favourites?.folders ?? []).map((folder) => ({
       name: folder.name,
       stops: (folder.stops ?? []).map((stop) => ({ stop_code: stop.code, stop_name: stop.name, road: stop.road, services: stop.services ?? [], walk_minutes: stop.walk ?? null })),
-    })),
-  }));
+    }));
+    return { shared: folders.some((folder) => folder.stops.length > 0), folders };
+  });
+
+  async function findStopsTool(body, at) {
+    const query = body.query ?? null;
+    const near = body.near ?? null;
+    const limit = body.limit ?? 5;
+    if (query !== null && !(typeof query === "string" && query.length <= MAX_QUERY && !CONTROL.test(query) && /[A-Za-z0-9]/.test(query))) return { error: "invalid", field: "query" };
+    if (near !== null && !(typeof near === "object" && typeof near.lat === "number" && typeof near.lon === "number" && coordinate(near.lat, near.lon))) return { error: "invalid", field: "near" };
+    if (query === null && near === null) return { error: "invalid", field: "query" };
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_FIND) return { error: "invalid", field: "limit" };
+    const out = await readCharge(body.link, body.grant, at, () => ({ ok: true }));
+    if (!out.ok) return out;
+    const map = await loadStops();
+    if (!map) return { error: "unavailable" };
+    return { stops: findStops(map, { query, near, limit }) };
+  }
 
   async function getArrivals(body, at) {
     const invalid = stopArgs(body);
     const wanted = body.services ?? null;
     if (invalid) return invalid;
     if (wanted !== null && !(Array.isArray(wanted) && wanted.length <= MAX_SERVICES && wanted.every((service) => typeof service === "string" && SERVICE.test(service)))) return { error: "invalid", field: "services" };
-    let info = null;
-    const out = await readCharge(body.link, body.grant, at, (record) => {
-      info = shared(record, body.stop_code, null);
-      return info ? { ok: true } : { error: "not_shared" };
-    });
+    const located = await locate(body, at, false);
+    if (located.unlinked) return UNLINKED;
+    if (located.fail) return { error: located.fail };
+    const out = await readCharge(body.link, body.grant, at, () => ({ ok: true }));
     if (!out.ok) return out;
-    const names = wanted ? [...new Set(wanted)].filter((service) => info.services.includes(service)) : info.services;
-    if (names.length === 0) return { error: "not_shared" };
     const fetched = await board(body.stop_code);
     if (!fetched) return { error: "unavailable" };
+    const names = wanted ? [...new Set(wanted)] : located.stop.services;
+    if (names.some((name) => !located.stop.services.includes(name) && !fetched.services.some((service) => service.ServiceNo === name))) return { error: "unknown_service" };
     return {
       stop_code: body.stop_code,
-      stop_name: info.name,
+      stop_name: located.stop.name,
+      road: located.stop.road,
       fetched_at: fetched.at,
       services: names.map((name) => ({ service: name, buses: busList(fetched.services.find((service) => service.ServiceNo === name), at) })),
     };
   }
 
-  function alertCheck(record, body) {
-    const info = shared(record, body.stop_code, body.service);
-    if (!info) return { out: { sent: false, reason: "not_shared" } };
+  function alertCheck(record) {
     if (!record.allow?.alerts || !record.alertToken) return { out: { sent: false, reason: "alerts_off" } };
-    return { info };
+    return { ok: true };
   }
 
   async function sendLeaveAlert(body, at) {
@@ -680,8 +705,11 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
     if (invalid) return invalid;
     const given = body.walk_minutes ?? null;
     if (given !== null && !walkValue(given)) return { error: "invalid", field: "walk_minutes" };
+    const located = await locate(body, at, true);
+    if (located.unlinked) return UNLINKED;
+    if (located.fail) return { sent: false, reason: located.fail };
     const gate = await use(body.link, body.grant, at, (current) => {
-      const checked = alertCheck(current, body);
+      const checked = alertCheck(current);
       if (checked.out) return checked;
       const counters = charge(current.counters, "reads", at);
       if (!charge(current.counters, "alert", at) || !counters) return { out: { sent: false, reason: "rate_limited" } };
@@ -695,11 +723,11 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
 
     let claim = null;
     const out = await use(body.link, body.grant, at, (current) => {
-      const again = alertCheck(current, body);
+      const again = alertCheck(current);
       if (again.out) return again;
       const counters = charge(current.counters, "alert", at);
       if (!counters) return { out: { sent: false, reason: "rate_limited" } };
-      claim = { before: current.counters?.alert ?? null, token: current.alertToken, environment: current.environment, client: current.clients[body.grant].name ?? "", name: again.info.name };
+      claim = { before: current.counters?.alert ?? null, token: current.alertToken, environment: current.environment, client: current.clients[body.grant].name ?? "", name: located.stop.name };
       return { out: { claimed: true }, record: { ...current, counters } };
     });
     if (!out.claimed) return out;
@@ -729,11 +757,12 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
   async function startLive(body, at) {
     const invalid = stopArgs(body) ?? serviceArgs(body);
     if (invalid) return invalid;
+    const located = await locate(body, at, true);
+    if (located.unlinked) return UNLINKED;
+    if (located.fail) return { error: located.fail };
     const check = (current) => {
-      const info = shared(current, body.stop_code, body.service);
-      if (!info) return { out: { error: "not_shared" } };
       if (!current.allow?.live || !current.starter) return { out: { state: "off" } };
-      return { info };
+      return { info: located.stop };
     };
     let claim = null;
     const out = await use(body.link, body.grant, at, (current) => {
@@ -786,19 +815,21 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
     const length = minutesOf(to) - minutesOf(from);
     if (length <= 0 || length > MAX_RULE_WINDOW) return { error: "invalid", field: "time" };
     if (walk !== null && !walkValue(walk)) return { error: "invalid", field: "walk_minutes" };
+    const located = await locate(body, at, true);
+    if (located.unlinked) return UNLINKED;
+    if (located.fail) return { error: located.fail };
     let made = null;
     const out = await use(body.link, body.grant, at, (current) => {
-      const info = shared(current, body.stop_code, body.service);
-      if (!info) return { out: { error: "not_shared" } };
+      const info = located.stop;
       if (!current.allow?.alerts || !current.alertToken) return { out: { error: "alerts_off" } };
-      const minutesWalk = walk ?? info.walk;
+      const minutesWalk = walk ?? shared(current, body.stop_code, body.service)?.walk;
       if (!minutesWalk) return { out: { error: "walk_needed" } };
       const rules = current.rules ?? {};
       if (Object.keys(rules).length >= MAX_RULES) return { out: { error: "too_many" } };
       const counters = charge(current.counters, "rules", at);
       if (!counters) return { out: { error: "rate_limited" } };
       const id = ids();
-      const rule = { stopCode: body.stop_code, service: body.service, days: chosen, from, to, walk: minutesWalk, grant: body.grant, createdAt: at };
+      const rule = { stopCode: body.stop_code, service: body.service, name: info.name, days: chosen, from, to, walk: minutesWalk, grant: body.grant, createdAt: at };
       const summary = `Bus ${body.service} at ${info.name}, ${describeDays(chosen)} ${from}-${to}, ${minutesWalk} min walk`;
       made = { id, rule };
       return { out: { id, summary }, record: { ...current, counters, rules: { ...rules, [id]: rule } } };
@@ -814,7 +845,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
   }
 
   const listReminders = (body, at) => readCharge(body.link, body.grant, at, (record) => ({
-    reminders: Object.entries(record.rules ?? {}).sort(([, a], [, b]) => a.createdAt - b.createdAt).map(([id, rule]) => ({ id, stop_code: rule.stopCode, service: rule.service, days: rule.days, from: rule.from, to: rule.to, walk_minutes: rule.walk ?? null })),
+    reminders: Object.entries(record.rules ?? {}).sort(([, a], [, b]) => a.createdAt - b.createdAt).map(([id, rule]) => ({ id, stop_code: rule.stopCode, stop_name: rule.name ?? null, service: rule.service, days: rule.days, from: rule.from, to: rule.to, walk_minutes: rule.walk ?? null })),
   }));
 
   async function deleteReminder(body, at) {
@@ -837,6 +868,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, fetchStop, mak
     "grant.created": grantCreated,
     "grant.removed": grantRemoved,
     "tool.list_favourites": listFavourites,
+    "tool.find_stops": findStopsTool,
     "tool.get_arrivals": getArrivals,
     "tool.send_leave_alert": sendLeaveAlert,
     "tool.start_live_activity": startLive,

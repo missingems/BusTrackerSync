@@ -10,6 +10,7 @@
     "serviceAlertState": { ".read": false, ".write": false },
     "aiLinks": { ".read": false, ".write": false, ".indexOn": ["keepAt", "revoking"] },
     "aiRules": { ".read": false, ".write": false, ".indexOn": ["pend"] },
+    "aiStops": { ".read": false, ".write": false },
     "aiPairing": { ".read": false, ".write": false, ".indexOn": ["createdAt"] }
   }
 }

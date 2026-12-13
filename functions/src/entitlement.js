@@ -67,4 +67,50 @@ async function proOwner(signedTransaction, now = Date.now()) {
   return (await proCheck(signedTransaction, now)).owner;
 }
 
-module.exports = { proOwner, proCheck, refusal, owner, entitled, PRO_PRODUCT_IDS };
+const REVENUECAT_URL = "https://api.revenuecat.com/v1/subscribers/";
+const REVENUECAT_ENTITLEMENT = "pro";
+const REVENUECAT_TIMEOUT = 5000;
+const REVENUECAT_SKEW = 10 * 60 * 1000;
+
+async function revenueCatCheck({ customer, secret, fetcher = fetch, now = Date.now() }) {
+  if (typeof customer !== "string" || !customer || typeof secret !== "string" || !secret) return { off: true, owner: null, reason: "no customer" };
+  let response;
+  try {
+    response = await fetcher(`${REVENUECAT_URL}${encodeURIComponent(customer)}`, {
+      headers: { Authorization: `Bearer ${secret}`, accept: "application/json" },
+      signal: AbortSignal.timeout(REVENUECAT_TIMEOUT),
+    });
+  } catch {
+    return { unavailable: true, owner: null, reason: "revenuecat unreachable" };
+  }
+  if (response.status === 404) return { owner: null, reason: "unknown customer" };
+  if (!response.ok) return { unavailable: true, owner: null, reason: `revenuecat ${response.status}` };
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    return { unavailable: true, owner: null, reason: "revenuecat bad body" };
+  }
+  const subscriber = body?.subscriber;
+  const entitlement = subscriber?.entitlements?.[REVENUECAT_ENTITLEMENT];
+  if (!entitlement) return { owner: null, reason: "no entitlement" };
+  const expires = entitlement.expires_date == null ? null : Date.parse(entitlement.expires_date);
+  if (Number.isNaN(expires)) return { owner: null, reason: "bad expiry" };
+  const original = subscriber.original_app_user_id;
+  if (typeof original !== "string" || !original) return { owner: null, reason: "no original user" };
+  const stated = Date.parse(body.request_date);
+  const reference = Number.isFinite(stated) && Math.abs(stated - now) <= REVENUECAT_SKEW ? stated : now;
+  if (expires !== null && expires <= reference) return { owner: null, reason: "expired" };
+  return { owner: crypto.createHash("sha256").update(original).digest("hex").slice(0, 32), reason: null, expires };
+}
+
+async function proStatus({ transaction, customer, secret, fetcher, now = Date.now() }) {
+  const apple = await proCheck(transaction, now);
+  if (apple.owner) return { owner: apple.owner, expires: apple.expires ?? null };
+  if (customer == null || !secret) return { owner: null, expires: null };
+  const found = await revenueCatCheck({ customer, secret, fetcher, now });
+  if (found.unavailable) return { owner: null, expires: null, unavailable: true };
+  return { owner: found.owner, expires: found.expires ?? null };
+}
+
+module.exports = { proOwner, proCheck, proStatus, revenueCatCheck, refusal, owner, entitled, PRO_PRODUCT_IDS };

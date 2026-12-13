@@ -4,6 +4,7 @@ const { isDeadToken } = require("./apns");
 const STARTER = /^[A-Za-z0-9-]{32,64}$/;
 const TOKEN = /^[0-9a-f]{32,512}$/;
 const STOP = /^\d{5}$/;
+const CUSTOMER = /^[\x20-\x7e]{1,120}$/;
 const SERVICE = /^[0-9A-Za-z]{1,5}$/;
 const OPERATOR = /^[A-Za-z]{2,6}$/;
 const ATTRIBUTES_TYPE = "BusActivityAttributes";
@@ -34,7 +35,7 @@ function startPayload({ service, stopCode, stopName, road, operatorCode, destina
   };
 }
 
-function makeStartHandler({ starters, owners, activities, proOwner, fetchStop, makeAPNs, emulated = false, now = () => Date.now() }) {
+function makeStartHandler({ starters, owners, activities, proOwner, proStatus, fetchStop, makeAPNs, emulated = false, now = () => Date.now() }) {
   return async (request, response) => {
     if (request.method === "DELETE") {
       const starter = String(request.query?.starter ?? "");
@@ -48,9 +49,19 @@ function makeStartHandler({ starters, owners, activities, proOwner, fetchStop, m
     if (!STARTER.test(starter)) return response.status(400).send("bad starter");
 
     if (request.method === "PUT") {
-      const { token, environment, transaction } = body;
+      const { token, environment, transaction, customer } = body;
       if (!TOKEN.test(token ?? "") || !["sandbox", "production"].includes(environment)) return response.status(400).send("bad registration");
-      const owner = emulated ? null : await proOwner(transaction);
+      if (customer != null && !(typeof customer === "string" && CUSTOMER.test(customer))) return response.status(400).send("bad registration");
+      let owner;
+      if (emulated) {
+        owner = null;
+      } else if (customer != null && proStatus) {
+        const check = await proStatus(transaction, customer);
+        if (check.unavailable) return response.status(503).send("try again");
+        owner = check.owner;
+      } else {
+        owner = await proOwner(transaction);
+      }
       if (!emulated && !owner) {
         await starters().child(starter).remove();
         return response.status(403).send("not pro");

@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { memoryRef } = require("./support/memory-ref");
+const { catalogue } = require("./support/catalogue");
 const { makeAILinkHandler, signature, sweep } = require("../src/aiLink");
 const { pollAIRules, singapore } = require("../src/aiRules");
 
@@ -37,11 +38,13 @@ function fakeResponse() {
   return response;
 }
 
+const catalogueData = catalogue();
+
 async function setup({ time = "07:45" } = {}) {
   const first = { nullFirst: true };
   const data = { links: memoryRef({}, first), pairings: memoryRef({}, first), starters: memoryRef({}, first), rules: memoryRef({}, first) };
   const clock = { at: MONDAY(time) };
-  const state = { etas: { 14: [390] }, down: false, push: { status: 200, reason: null }, expires: null, revokeFails: false, hook: null };
+  const state = { catalogue: undefined, etas: { 14: [390] }, down: false, push: { status: 200, reason: null }, expires: null, revokeFails: false, hook: null };
   const pushes = [];
   const fetches = [];
   const warnings = [];
@@ -64,6 +67,7 @@ async function setup({ time = "07:45" } = {}) {
     starters: () => data.starters,
     ruleIndex: () => data.rules,
     proOwner: async (transaction) => (transaction === "pro" ? "owner1" : null),
+    stops: async () => (state.catalogue === null ? null : catalogueData),
     proStatus: async (transaction) => ({ owner: transaction === "pro" ? "owner1" : null, expires: state.expires }),
     fetchStop,
     makeAPNs,
@@ -99,7 +103,7 @@ test("creating a rule writes the link copy and the flat index together", async (
   const context = await setup();
   const made = await context.rule();
   assert.deepEqual(made, { id: "r1", summary: "Bus 14 at Orchard Stn, weekdays 07:30-08:15, 5 min walk" });
-  assert.deepEqual(context.link().rules.r1, { stopCode: "09037", service: "14", days: ["mon", "tue", "wed", "thu", "fri"], from: "07:30", to: "08:15", walk: 5, grant: G1, createdAt: MONDAY(), });
+  assert.deepEqual(context.link().rules.r1, { stopCode: "09037", service: "14", name: "Orchard Stn", days: ["mon", "tue", "wed", "thu", "fri"], from: "07:30", to: "08:15", walk: 5, grant: G1, createdAt: MONDAY() });
   assert.deepEqual(context.data.rules.data.r1, { link: LINK, grant: G1, stop: "09037", service: "14", days: ["mon", "tue", "wed", "thu", "fri"], from: "07:30", to: "08:15", walk: 5, createdAt: MONDAY(), lastFired: null, pend: "07:30" });
   const listed = await context.internal({ op: "tool.list_leave_reminders", link: LINK, grant: G1 });
   assert.equal(listed.reminders[0].walk_minutes, 5);
@@ -318,14 +322,12 @@ test("every re-check failure skips the push", async () => {
   assert.equal((await paid.tick()).fired, 1);
 });
 
-test("a rule is deleted when its link, grant or sharing is gone", async () => {
+test("a rule is deleted when its link or grant is gone", async () => {
   const cases = {
     "link missing": (context) => { delete context.data.links.data[LINK]; },
     "link revoking": (context) => { context.data.links.data[LINK] = { revoking: true, updatedAt: context.clock.at }; },
     "link expired": (context) => { context.link().updatedAt = context.link().usedAt = context.clock.at - 91 * DAY; },
     "grant missing": (context) => { delete context.link().clients[G1]; },
-    "stop unshared": (context) => { context.link().favourites = { folders: [] }; },
-    "service unshared": (context) => { context.link().favourites.folders[0].stops[0].services = ["174"]; },
   };
   for (const [name, change] of Object.entries(cases)) {
     const context = await setup();
@@ -414,18 +416,27 @@ test("losing Pro deletes the rules too", async () => {
   assert.deepEqual(context.data.rules.data, {});
 });
 
-test("a PUT that no longer shares a stop or service deletes those rules", async () => {
+test("a PUT that no longer shares a stop or service keeps the rules and they still fire", async () => {
   const context = await setup();
   await context.rule();
   await context.rule({ service: "174" });
   await context.rule({ stop_code: "01012", service: "7" });
-  const narrowed = { folders: [{ name: "Home", stops: [{ code: "09037", name: "Orchard Stn", road: "Orchard Blvd", services: ["14"], walk: 5 }, { code: "01012", name: "Hotel Grand", road: "Victoria St", services: ["7"], walk: 4 }] }] };
-  await context.put({ favourites: narrowed });
-  assert.deepEqual(Object.keys(context.data.rules.data).sort(), ["r1", "r3"]);
-  assert.deepEqual(Object.keys(context.link().rules).sort(), ["r1", "r3"]);
-  await context.put({ favourites: { folders: [] } });
-  assert.deepEqual(context.data.rules.data, {});
-  assert.equal(context.link().rules, null);
+  await context.put({ favourites: { folders: [{ name: "Home", stops: [{ code: "09037", name: "Orchard Stn", road: "Orchard Blvd", services: ["174"], walk: 5 }] }] } });
+  assert.deepEqual(Object.keys(context.data.rules.data).sort(), ["r1", "r2", "r3"]);
+  await context.put({ favourites: undefined });
+  assert.deepEqual(Object.keys(context.link().rules).sort(), ["r1", "r2", "r3"]);
+  assert.equal((await context.tick()).fired, 1);
+  assert.deepEqual(context.pushes[0].payload.aps.alert["loc-args"], ["5", "Orchard Stn"]);
+});
+
+test("a rule on a stop nobody shares fires with the catalogue name", async () => {
+  const context = await setup();
+  await context.put({ favourites: undefined });
+  context.state.etas = { 7: [250] };
+  assert.deepEqual((await context.rule({ stop_code: "01012", service: "7", walk_minutes: 4 })).summary, "Bus 7 at Hotel Grand, weekdays 07:30-08:15, 4 min walk");
+  assert.equal((await context.tick()).fired, 1);
+  assert.deepEqual(context.pushes[0].payload.aps.alert["loc-args"], ["4", "Hotel Grand"]);
+  assert.deepEqual(await context.rule({ stop_code: "11111", service: "7", walk_minutes: 4 }), { error: "unknown_stop" });
 });
 
 test("the 90 day sweep and its tombstones delete the rules", async () => {

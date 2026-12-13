@@ -111,14 +111,9 @@ async function pollAIRules({ links, ruleIndex, fetchStop, makeAPNs, now = () => 
       stats.removed += 1;
       return null;
     }
-    const info = shared(record, rule.stop, rule.service);
-    if (!info) {
-      await dropRule(id, rule.link);
-      return null;
-    }
     const pro = emulated || (Boolean(record.owner) && (record.proUntil == null || record.proUntil + PRO_GRACE > at));
     if (!record.allow?.alerts || !record.alertToken || !pro) return false;
-    return { record, info };
+    return { record, name: record.rules[id].name ?? shared(record, rule.stop, rule.service)?.name ?? rule.stop };
   }
 
   function giveBack(id, before) {
@@ -138,7 +133,7 @@ async function pollAIRules({ links, ruleIndex, fetchStop, makeAPNs, now = () => 
     const early = now();
     const bus = fitting(board, rule, early);
     if (!bus) return;
-    const push = leavePush({ link: rule.link, service: rule.service, stopCode: rule.stop, stopName: checked.info.name, minutes: Math.floor((bus.time - early) / 60_000), walk: rule.walk, client: checked.record.clients[rule.grant].name ?? "", eta: bus.time, now: early });
+    const push = leavePush({ link: rule.link, service: rule.service, stopCode: rule.stop, stopName: checked.name, minutes: Math.floor((bus.time - early) / 60_000), walk: rule.walk, client: checked.record.clients[rule.grant].name ?? "", eta: bus.time, now: early });
 
     let before = null;
     let claimed = false;

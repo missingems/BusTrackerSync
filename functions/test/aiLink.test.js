@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { memoryRef } = require("./support/memory-ref");
+const { catalogue } = require("./support/catalogue");
 const { makeAILinkHandler, makeRevoke, sweep, signature, leavePush } = require("../src/aiLink");
 
 const NOW = Date.parse("2026-12-12T09:00:00+08:00");
@@ -14,6 +15,7 @@ const PUSH_TOKEN = "cd".repeat(40);
 const DEVICE = "device-0001-abcdefgh";
 const GRANT = "grant-0001-abcdef";
 const REQUEST = "request-0123456789abcdef";
+const UNLINKED_REPLY = { error: "unlinked" };
 const sha = (value) => crypto.createHash("sha256").update(value).digest("hex");
 
 const favourites = {
@@ -34,6 +36,8 @@ function fakeResponse() {
   return response;
 }
 
+const catalogueData = catalogue();
+
 function setup({ owner = "owner1", aiSecret = AI } = {}) {
   const first = { nullFirst: true };
   const data = { links: memoryRef({}, first), pairings: memoryRef({}, first), starters: memoryRef({}, first), rules: memoryRef({}, first) };
@@ -41,7 +45,7 @@ function setup({ owner = "owner1", aiSecret = AI } = {}) {
   const pushes = [];
   const revokes = [];
   const fetches = [];
-  const state = { reminders: true, revokeFails: false, lta: "ok", push: { status: 200, reason: null }, services: null };
+  const state = { status: null, catalogue: undefined, reminders: true, revokeFails: false, lta: "ok", push: { status: 200, reason: null }, services: null };
   const bus = (seconds, load = "SEA", type = "DD") => ({ EstimatedArrival: new Date(clock.at + seconds * 1000).toISOString(), Load: load, Type: type });
   state.services = () => [
     { ServiceNo: "14", Operator: "SBST", NextBus: bus(200, "SEA", "DD"), NextBus2: bus(500, "SDA", "SD"), NextBus3: bus(900, "LSD", "BD") },
@@ -54,6 +58,8 @@ function setup({ owner = "owner1", aiSecret = AI } = {}) {
     starters: () => data.starters,
     ruleIndex: () => data.rules,
     proOwner: async (transaction) => (transaction === "pro" ? owner : null),
+    proStatus: async (transaction, customer) => (state.status ? state.status(transaction, customer) : { owner: transaction === "pro" ? owner : null, expires: null }),
+    stops: async () => (state.catalogue === null ? null : catalogueData),
     fetchStop: async (code) => {
       fetches.push(code);
       if (state.lta === "down") throw new Error(`LTA 503 for ${code}`);
@@ -139,8 +145,11 @@ test("PUT validates the whole request", async () => {
   const stop = (extra = {}) => ({ code: "09037", name: "A", road: "B", services: ["14"], ...extra });
   const folder = (stops, name = "Home") => ({ name, stops });
   const cases = {
-    "no favourites": { favourites: undefined },
-    "no folders": { favourites: {} },
+    "folders not a list": { favourites: { folders: "x" } },
+    "favourites not an object": { favourites: "x" },
+    "bad customer": { customer: "x".repeat(121) },
+    "customer not a string": { customer: 7 },
+    "customer with a newline": { customer: "a\nb" },
     "bad link": { link: "short" },
     "no device": { device: undefined },
     "short device": { device: "short" },
@@ -171,6 +180,18 @@ test("PUT validates the whole request", async () => {
   const limit = { favourites: { folders: [folder(Array.from({ length: 30 }, () => stop({ services: Array.from({ length: 40 }, (_, i) => `S${i}`), walk: 30, name: " trimmed " }))), folder(Array.from({ length: 30 }, () => stop()), "B")] } };
   assert.equal((await exact.call("PUT", putBody(limit))).statusCode, 204);
   assert.equal(exact.record().favourites.folders[0].stops[0].name, "trimmed");
+});
+
+test("PUT needs no favourites at all", async () => {
+  for (const extra of [{ favourites: undefined }, { favourites: null }, { favourites: {} }, { favourites: { folders: [] } }, { favourites: { folders: [{ name: "Empty", stops: [] }] } }]) {
+    const context = setup();
+    assert.equal((await context.call("PUT", putBody(extra))).statusCode, 204, JSON.stringify(extra));
+    await context.internal({ op: "grant.created", link: LINK, grant: GRANT, client: "Claude" });
+    assert.equal(context.record().favourites?.folders?.some((folder) => folder.stops?.length) ?? false, false);
+    const listed = await context.tool("tool.list_favourites");
+    assert.equal(listed.shared, false);
+    assert.deepEqual(listed.folders.flatMap((folder) => folder.stops), []);
+  }
 });
 
 test("PUT without Pro stores nothing for a new link", async () => {
@@ -543,6 +564,7 @@ test("tools answer unlinked for unknown links, unknown grants and bad ids", asyn
 test("list_favourites returns the shared folders", async () => {
   const context = await linked();
   assert.deepEqual(await context.tool("tool.list_favourites"), {
+    shared: true,
     folders: [
       { name: "Home", stops: [{ stop_code: "09037", stop_name: "Orchard Stn", road: "Orchard Blvd", services: ["14", "174"], walk_minutes: 5 }, { stop_code: "83139", stop_name: "Bedok Int", road: "Bedok Rd", services: ["8"], walk_minutes: null }] },
       { name: "Work", stops: [{ stop_code: "01012", stop_name: "Hotel Grand", road: "Victoria St", services: ["7"], walk_minutes: null }] },
@@ -550,21 +572,22 @@ test("list_favourites returns the shared folders", async () => {
   });
 });
 
-test("get_arrivals reports minutes, ETAs, load and type for shared services only", async () => {
+test("get_arrivals reports minutes, ETAs, load and type for the stop's services", async () => {
   const context = await linked();
   const result = await context.tool("tool.get_arrivals", { stop_code: "09037" });
   assert.equal(result.stop_code, "09037");
   assert.equal(result.stop_name, "Orchard Stn");
   assert.equal(result.fetched_at, NOW);
-  assert.deepEqual(result.services.map((service) => service.service), ["14", "174"]);
+  assert.equal(result.road, "Orchard Blvd");
+  assert.deepEqual(result.services.map((service) => service.service), ["14", "99", "174"]);
   assert.deepEqual(result.services[0].buses, [
     { minutes: 3, eta: NOW + 200_000, load: "seats", type: "double" },
     { minutes: 8, eta: NOW + 500_000, load: "standing", type: "single" },
     { minutes: 15, eta: NOW + 900_000, load: "full", type: "bendy" },
   ]);
-  assert.deepEqual(result.services[1].buses, [{ minutes: 1, eta: NOW + 70_000, load: "seats", type: "double" }]);
-  const filtered = await context.tool("tool.get_arrivals", { stop_code: "09037", services: ["174", "99"] });
-  assert.deepEqual(filtered.services.map((service) => service.service), ["174"]);
+  assert.deepEqual(result.services[2].buses, [{ minutes: 1, eta: NOW + 70_000, load: "seats", type: "double" }]);
+  const filtered = await context.tool("tool.get_arrivals", { stop_code: "09037", services: ["174", "14"] });
+  assert.deepEqual(filtered.services.map((service) => service.service), ["174", "14"]);
 });
 
 test("get_arrivals lists a shared service with no bus as empty", async () => {
@@ -573,23 +596,79 @@ test("get_arrivals lists a shared service with no bus as empty", async () => {
   assert.deepEqual(result.services, [{ service: "8", buses: [] }]);
 });
 
-test("get_arrivals refuses unshared stops and services and bad input", async () => {
+test("get_arrivals refuses unknown stops and services and bad input", async () => {
   const context = await linked();
-  assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "11111" }), { error: "not_shared" });
-  assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "09037", services: ["99"] }), { error: "not_shared" });
+  assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "11111" }), { error: "unknown_stop" });
+  assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "09037", services: ["8"] }), { error: "unknown_service" });
   assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "9037" }), { error: "invalid", field: "stop_code" });
   assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "09037", services: "14" }), { error: "invalid", field: "services" });
-  assert.deepEqual(context.fetches, []);
+  assert.deepEqual(context.fetches, ["09037"]);
 });
 
-test("a stop saved with no services shares none of them", async () => {
+test("any stop works with nothing shared, and the names come from the catalogue", async () => {
   const context = setup();
-  await context.call("PUT", putBody({ favourites: { folders: [{ name: "All", stops: [{ code: "09037", name: "Orchard Stn", road: "Orchard Blvd", services: [] }] }] } }));
+  await context.call("PUT", putBody({ favourites: undefined }));
   await context.internal({ op: "grant.created", link: LINK, grant: GRANT, client: "Claude" });
-  assert.deepEqual((await context.tool("tool.list_favourites")).folders[0].stops[0].services, []);
-  assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "09037" }), { error: "not_shared" });
-  assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "09037", service: "14" }), { sent: false, reason: "not_shared" });
+  const result = await context.tool("tool.get_arrivals", { stop_code: "01012", services: ["7"] });
+  assert.equal(result.stop_name, "Hotel Grand");
+  assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "09037", service: "14" }), { sent: true, minutes: 3, next_minutes: [8, 15] });
+  assert.deepEqual(context.pushes[0].payload.aps.alert["loc-args"], ["8", "Orchard Stn"]);
+});
+
+test("an unknown stop or service is refused before any LTA read, and an unlinked grant stays unlinked", async () => {
+  const context = await linked();
+  assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "11111", service: "14" }), { sent: false, reason: "unknown_stop" });
+  assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "83139", service: "7" }), { sent: false, reason: "unknown_service" });
+  assert.deepEqual(await context.tool("tool.start_live_activity", { stop_code: "11111", service: "14" }), { error: "unknown_stop" });
+  assert.deepEqual(await context.tool("tool.start_live_activity", { stop_code: "09037", service: "7" }), { error: "unknown_service" });
+  assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "11111", grant: "nobody" }), UNLINKED_REPLY);
   assert.deepEqual(context.fetches, []);
+  assert.deepEqual(context.pushes, []);
+  assert.equal(context.record().counters, null);
+  assert.equal(context.record().usedAt ?? null, null);
+});
+
+test("tools answer unavailable while the stop catalogue cannot load", async () => {
+  const context = await linked();
+  context.state.catalogue = null;
+  assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "09037" }), { error: "unavailable" });
+  assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "09037", service: "14" }), { sent: false, reason: "unavailable" });
+  assert.deepEqual(await context.tool("tool.find_stops", { query: "orchard" }), { error: "unavailable" });
+  assert.deepEqual(await context.tool("tool.list_favourites"), { shared: true, folders: (await context.tool("tool.list_favourites")).folders });
+});
+
+test("find_stops matches codes, words and distance, and validates its input", async () => {
+  const context = await linked();
+  const find = (extra) => context.tool("tool.find_stops", extra);
+  assert.deepEqual((await find({ query: "090" })).stops.map((stop) => stop.code), ["09037"]);
+  assert.deepEqual(await find({ query: "09037" }), { stops: [{ code: "09037", name: "Orchard Stn", road: "Orchard Blvd", services: ["14", "99", "174"] }] });
+  assert.deepEqual((await find({ query: "orch" })).stops.map((stop) => stop.code), ["09037", "22222"]);
+  assert.deepEqual((await find({ query: "ORCHARD blvd" })).stops.map((stop) => stop.code), ["09037"]);
+  assert.deepEqual((await find({ query: "victoria", limit: 1 })).stops.length, 1);
+  assert.deepEqual((await find({ query: "grand pac" })).stops, []);
+  const near = (await find({ near: { lat: 1.3041, lon: 103.8321 }, limit: 3 })).stops;
+  assert.deepEqual(near.map((stop) => stop.code), ["22222", "09037", "01012"]);
+  assert.ok(near[0].distance_m <= 2 && near[1].distance_m > near[0].distance_m && near[2].distance_m > near[1].distance_m);
+  const both = (await find({ query: "victoria", near: { lat: 1.2977, lon: 103.8532 } })).stops;
+  assert.deepEqual(both.map((stop) => stop.code), ["01013", "01012"]);
+  assert.deepEqual(await find({}), { error: "invalid", field: "query" });
+  assert.deepEqual(await find({ query: "!!" }), { error: "invalid", field: "query" });
+  assert.deepEqual(await find({ query: "x".repeat(61) }), { error: "invalid", field: "query" });
+  assert.deepEqual(await find({ query: "a", limit: 11 }), { error: "invalid", field: "limit" });
+  assert.deepEqual(await find({ query: "a", limit: 0 }), { error: "invalid", field: "limit" });
+  assert.deepEqual(await find({ near: { lat: 40, lon: 103.8 } }), { error: "invalid", field: "near" });
+  assert.deepEqual(await find({ near: { lat: "1.3", lon: 103.8 } }), { error: "invalid", field: "near" });
+  assert.equal((await find({ query: "orchard" })).stops.length, 2);
+});
+
+test("find_stops charges the reads budget and stores nothing it was given", async () => {
+  const context = await linked();
+  for (let i = 0; i < 59; i += 1) assert.ok((await context.tool("tool.find_stops", { query: "orchard" })).stops, `find ${i}`);
+  assert.ok((await context.tool("tool.find_stops", { near: { lat: 1.30123, lon: 103.83456 } })).stops);
+  assert.deepEqual(await context.tool("tool.find_stops", { query: "orchard" }), { error: "rate_limited" });
+  assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "09037" }), { error: "rate_limited" });
+  assert.ok(!JSON.stringify(context.data.links.data).includes("103.83456"));
+  assert.ok(!JSON.stringify(context.data.links.data).includes("1.30123"));
 });
 
 test("get_arrivals reads LTA through a 20 second per-stop cache", async () => {
@@ -677,12 +756,12 @@ test("leavePush leaves the subtitle out without a client name", () => {
   assert.equal(payload.aps.alert["loc-key"], "AILeaveBodyWalk");
 });
 
-test("send_leave_alert reports no_bus without using quota, and not_shared", async () => {
+test("send_leave_alert reports no_bus without using quota, and unknown stops", async () => {
   const context = await linked();
   assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "83139", service: "8" }), { sent: false, reason: "no_bus" });
   assert.equal(context.record().counters?.alert, undefined);
-  assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "09037", service: "99" }), { sent: false, reason: "not_shared" });
-  assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "11111", service: "14" }), { sent: false, reason: "not_shared" });
+  assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "09037", service: "8" }), { sent: false, reason: "unknown_service" });
+  assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "11111", service: "14" }), { sent: false, reason: "unknown_stop" });
   assert.deepEqual(context.pushes, []);
   assert.deepEqual((await context.tool("tool.send_leave_alert", { stop_code: "09037", service: "14" })).sent, true);
 });
@@ -772,7 +851,7 @@ test("start_live_activity maps the other outcomes", async () => {
   assert.deepEqual(await start(), { state: "off" });
   assert.equal(context.data.starters.data[STARTER], undefined);
   assert.equal(context.record().counters.live.n, 1);
-  assert.deepEqual(await context.tool("tool.start_live_activity", { stop_code: "09037", service: "99" }), { error: "not_shared" });
+  assert.deepEqual(await context.tool("tool.start_live_activity", { stop_code: "09037", service: "8" }), { error: "unknown_service" });
 });
 
 test("start_live_activity is off without allow.live, a starter or its record", async () => {
@@ -814,8 +893,8 @@ test("set_leave_reminder validates and summarises, list and delete follow", asyn
   assert.deepEqual((await set({ service: "174", days: ["sun", "sat"], from: "09:00", to: "09:10", walk_minutes: 12 })).summary, "Bus 174 at Orchard Stn, weekends 09:00-09:10, 12 min walk");
   assert.deepEqual(await context.tool("tool.list_leave_reminders"), {
     reminders: [
-      { id: "rule1", stop_code: "09037", service: "14", days: ["mon", "tue", "wed", "thu", "fri"], from: "07:30", to: "08:15", walk_minutes: 5 },
-      { id: "rule2", stop_code: "09037", service: "174", days: ["sat", "sun"], from: "09:00", to: "09:10", walk_minutes: 12 },
+      { id: "rule1", stop_code: "09037", stop_name: "Orchard Stn", service: "14", days: ["mon", "tue", "wed", "thu", "fri"], from: "07:30", to: "08:15", walk_minutes: 5 },
+      { id: "rule2", stop_code: "09037", stop_name: "Orchard Stn", service: "174", days: ["sat", "sun"], from: "09:00", to: "09:10", walk_minutes: 12 },
     ],
   });
   assert.deepEqual(await context.tool("tool.delete_leave_reminder", { id: "rule1" }), { deleted: true });
@@ -835,8 +914,8 @@ test("set_leave_reminder rejects bad rules", async () => {
   assert.deepEqual(await set({ from: "08:00", to: "08:00" }), { error: "invalid", field: "time" });
   assert.deepEqual(await set({ from: "07:00", to: "08:01" }), { error: "invalid", field: "time" });
   assert.deepEqual(await set({ walk_minutes: 31 }), { error: "invalid", field: "walk_minutes" });
-  assert.deepEqual(await set({ service: "99" }), { error: "not_shared" });
-  assert.deepEqual(await set({ stop_code: "11111" }), { error: "not_shared" });
+  assert.deepEqual(await set({ service: "8" }), { error: "unknown_service" });
+  assert.deepEqual(await set({ stop_code: "11111" }), { error: "unknown_stop" });
   assert.equal((await set({ from: "07:00", to: "08:00" })).id, "rule1");
   assert.equal(context.record().rules.rule1.walk, 5);
 });
@@ -867,18 +946,19 @@ test("rule edits are limited to 20 a day", async () => {
   assert.ok((await context.tool("tool.set_leave_reminder", { stop_code: "09037", service: "14", days: ["mon"], from: "07:30", to: "08:00" })).id);
 });
 
-test("replacing favourites drops rules whose stop or service is no longer shared", async () => {
+test("replacing or emptying the favourites keeps the rules", async () => {
   const context = await linked();
-  const set = (stop_code, service) => context.tool("tool.set_leave_reminder", { stop_code, service, days: ["mon"], from: "07:30", to: "08:00" });
+  const set = (stop_code, service) => context.tool("tool.set_leave_reminder", { stop_code, service, days: ["mon"], from: "07:30", to: "08:00", walk_minutes: 4 });
   await set("09037", "14");
   await set("09037", "174");
   await set("83139", "8");
   const narrowed = { folders: [{ name: "Home", stops: [{ code: "09037", name: "Orchard Stn", road: "Orchard Blvd", services: ["14"] }] }] };
   await context.call("PUT", putBody({ favourites: narrowed }));
-  assert.deepEqual(Object.keys(context.record().rules), ["rule1"]);
-  await context.call("PUT", putBody({ favourites: { folders: [] } }));
-  assert.equal(context.record().rules, null);
-  assert.deepEqual((await context.tool("tool.list_leave_reminders")).reminders, []);
+  assert.deepEqual(Object.keys(context.record().rules), ["rule1", "rule2", "rule3"]);
+  await context.call("PUT", putBody({ favourites: undefined }));
+  assert.deepEqual(Object.keys(context.record().rules), ["rule1", "rule2", "rule3"]);
+  assert.deepEqual(Object.keys(context.data.rules.data), ["rule1", "rule2", "rule3"]);
+  assert.equal((await context.tool("tool.list_leave_reminders")).reminders.length, 3);
 });
 
 test("makeRevoke signs the body the Worker receives", async () => {
@@ -1003,7 +1083,7 @@ test("another device without takeover gets 409 and nothing changes", async () =>
   assert.deepEqual(context.data.links.data, before);
 });
 
-test("takeover moves the tokens and snapshot, keeps clients, and drops unshared rules", async () => {
+test("takeover moves the tokens and snapshot, keeps clients and rules", async () => {
   const context = await linked();
   await context.tool("tool.set_leave_reminder", { stop_code: "09037", service: "14", days: ["mon"], from: "07:30", to: "08:00" });
   await context.tool("tool.set_leave_reminder", { stop_code: "09037", service: "174", days: ["mon"], from: "07:30", to: "08:00" });
@@ -1018,10 +1098,10 @@ test("takeover moves the tokens and snapshot, keeps clients, and drops unshared 
   assert.equal(stored.starter, null);
   assert.equal(stored.favourites.folders[0].name, "Mine");
   assert.deepEqual(Object.keys(stored.clients), [GRANT]);
-  assert.deepEqual(Object.keys(stored.rules), ["rule1"]);
-  assert.deepEqual(Object.keys(context.data.rules.data), ["rule1"]);
+  assert.deepEqual(Object.keys(stored.rules), ["rule1", "rule2", "rule3"]);
+  assert.deepEqual(Object.keys(context.data.rules.data), ["rule1", "rule2", "rule3"]);
   assert.equal((await context.call("PUT", putBody())).statusCode, 409);
-  assert.deepEqual(await context.tool("tool.list_favourites"), { folders: [{ name: "Mine", stops: [{ stop_code: "09037", stop_name: "Orchard Stn", road: "Orchard Blvd", services: ["14"], walk_minutes: 5 }] }] });
+  assert.deepEqual(await context.tool("tool.list_favourites"), { shared: true, folders: [{ name: "Mine", stops: [{ stop_code: "09037", stop_name: "Orchard Stn", road: "Orchard Blvd", services: ["14"], walk_minutes: 5 }] }] });
 });
 
 test("pushes after a takeover go to the new token only", async () => {
@@ -1155,4 +1235,30 @@ test("a leave alert carries content-available so the app can refresh in the back
   assert.equal(context.pushes[0].payload.aps["content-available"], 1);
   assert.ok(context.pushes[0].payload.aps.alert["title-loc-key"]);
   assert.equal(leavePush({ link: LINK, service: "14", stopCode: "09037", stopName: "A", minutes: 1, eta: NOW, now: NOW }).payload.aps["content-available"], 1);
+});
+
+test("PUT passes the RevenueCat customer to the Pro check and accepts what it grants", async () => {
+  const context = setup();
+  const seen = [];
+  context.state.status = async (transaction, customer) => { seen.push([transaction, customer]); return { owner: customer === "$RCAnonymousID:abc" ? "rc-owner" : null, expires: NOW + 1000 }; };
+  assert.equal((await context.call("PUT", putBody({ transaction: undefined, customer: "$RCAnonymousID:abc" }))).statusCode, 204);
+  assert.deepEqual(seen, [[undefined, "$RCAnonymousID:abc"]]);
+  assert.equal(context.record().owner, "rc-owner");
+  assert.equal(context.record().proUntil, NOW + 1000);
+  assert.equal((await context.call("PUT", putBody({ transaction: undefined, customer: "someone-else" }))).statusCode, 403);
+  assert.equal(context.record(), undefined);
+});
+
+test("PUT answers 503, not 403, and keeps the link when the Pro check is unavailable", async () => {
+  const context = await linked();
+  context.state.status = async () => ({ owner: null, expires: null, unavailable: true });
+  const response = await context.call("PUT", putBody({ transaction: undefined, customer: "x" }));
+  assert.equal(response.statusCode, 503);
+  assert.equal(response.payload, "try again");
+  assert.ok(context.record());
+  assert.deepEqual(context.revokes, []);
+  const fresh = setup();
+  fresh.state.status = context.state.status;
+  assert.equal((await fresh.call("PUT", putBody({ customer: "x" }))).statusCode, 503);
+  assert.deepEqual(fresh.data.links.data, {});
 });

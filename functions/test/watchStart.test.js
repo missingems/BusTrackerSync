@@ -140,3 +140,67 @@ test("delete forgets the starter", async () => {
   assert.equal((await context.call("DELETE", null, { starter: STARTER })).statusCode, 204);
   assert.equal(context.data.starters.data[STARTER], undefined);
 });
+
+function withRevenueCat(reply) {
+  const { proStatus } = require("../src/entitlement");
+  const data = { starters: memoryRef({}), owners: memoryRef({}), activities: memoryRef({}) };
+  const seen = [];
+  const handler = makeStartHandler({
+    starters: () => data.starters,
+    owners: () => data.owners,
+    activities: () => data.activities,
+    proOwner: async (transaction) => (transaction === "pro" ? "owner1" : null),
+    proStatus: (transaction, customer) => proStatus({ transaction, customer, secret: "sk_x", now: NOW, fetcher: async (url) => { seen.push(url); return reply(); } }),
+    fetchStop: async () => board,
+    makeAPNs: () => ({ send: async () => ({ status: 200 }), close() {} }),
+    now: () => NOW,
+  });
+  const call = async (method, body) => {
+    const response = fakeResponse();
+    await handler({ method, body, query: {} }, response);
+    return response;
+  };
+  return { data, seen, call };
+}
+
+const rcBody = (expires, extra = {}) => ({ ok: true, status: 200, json: async () => ({ request_date: new Date(NOW).toISOString(), subscriber: { original_app_user_id: "$RCAnonymousID:abc", entitlements: expires === undefined ? {} : { pro: { expires_date: expires } } } }), ...extra });
+const put = (extra = {}) => ({ starter: STARTER, token: TOKEN, environment: "production", transaction: "free", customer: "$RCAnonymousID:abc", ...extra });
+
+test("a RevenueCat customer registers a starter owned by the RevenueCat hash", async () => {
+  const context = withRevenueCat(() => rcBody(new Date(NOW + 86_400_000).toISOString()));
+  assert.equal((await context.call("PUT", put())).statusCode, 204);
+  const stored = (await context.data.starters.child(STARTER).get()).val();
+  assert.equal(stored.owner, require("node:crypto").createHash("sha256").update("$RCAnonymousID:abc").digest("hex").slice(0, 32));
+  assert.equal(stored.token, TOKEN);
+  assert.equal(context.seen.length, 1);
+});
+
+test("an expired or missing RevenueCat entitlement is 403 and removes the starter", async () => {
+  for (const reply of [() => rcBody(new Date(NOW - 1000).toISOString()), () => rcBody(undefined), () => ({ ok: false, status: 404, json: async () => ({}) })]) {
+    const context = withRevenueCat(reply);
+    await context.data.starters.child(STARTER).set({ token: TOKEN, environment: "production", owner: "x", updatedAt: NOW, lastStartAt: null });
+    const response = await context.call("PUT", put());
+    assert.equal(response.statusCode, 403);
+    assert.equal((await context.data.starters.child(STARTER).get()).val(), null);
+  }
+});
+
+test("a RevenueCat outage is 503 and keeps the existing starter", async () => {
+  for (const reply of [() => ({ ok: false, status: 500, json: async () => ({}) }), () => { throw new Error("offline"); }]) {
+    const context = withRevenueCat(reply);
+    const record = { token: TOKEN, environment: "production", owner: "x", updatedAt: NOW, lastStartAt: null };
+    await context.data.starters.child(STARTER).set(record);
+    const response = await context.call("PUT", put());
+    assert.equal(response.statusCode, 503);
+    assert.deepEqual((await context.data.starters.child(STARTER).get()).val(), record);
+  }
+});
+
+test("without a customer the RevenueCat path is never touched, and a bad customer is 400", async () => {
+  const context = withRevenueCat(() => rcBody(null));
+  assert.equal((await context.call("PUT", put({ customer: undefined }))).statusCode, 403);
+  assert.equal((await context.call("PUT", put({ customer: undefined, transaction: "pro" }))).statusCode, 204);
+  assert.equal(context.seen.length, 0);
+  assert.equal((await context.call("PUT", put({ customer: "x".repeat(121) }))).statusCode, 400);
+  assert.equal((await context.call("PUT", put({ customer: 5 }))).statusCode, 400);
+});
