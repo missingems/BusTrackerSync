@@ -160,7 +160,7 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
 });
 
 exports.pollLiveActivities = onSchedule(
-  { region: REGION, schedule: "every 1 minutes", timeoutSeconds: 60, maxInstances: 1, secrets: [LTA_ACCOUNT_KEY, APNS_KEY] },
+  { region: REGION, schedule: "every 1 minutes", timeoutSeconds: 60, maxInstances: 1, cpu: "gcf_gen1", secrets: [LTA_ACCOUNT_KEY, APNS_KEY] },
   async () => {
     const apns = makeAPNs();
     const started = Date.now();
@@ -196,7 +196,7 @@ if (emulated) {
 exports.serviceAlerts = onRequest({ region: REGION, maxInstances: 5 }, makeSubscriptionHandler({ ref: alertSubscribers }));
 
 exports.pollServiceAlerts = onSchedule(
-  { region: REGION, schedule: "every 1 minutes", timeoutSeconds: 60, maxInstances: 1, secrets: [LTA_ACCOUNT_KEY, APNS_KEY] },
+  { region: REGION, schedule: "every 1 minutes", timeoutSeconds: 60, maxInstances: 1, cpu: "gcf_gen1", secrets: [LTA_ACCOUNT_KEY, APNS_KEY] },
   async () => {
     const apns = makeAPNs("serviceAlertPushes");
     try {
