@@ -188,7 +188,14 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
       const service = stop || !fetched ? null : mergedService(services, registration.service);
       const result = !fetched ? withoutData(registration, at) : stop ? nextStop(registration, services, at) : next(registration, service, at);
       if (!fetched && result.action === "none") {
-        if ((registration.failingSince ?? null) !== result.failingSince) await patch(ref, id, registration.token, { failingSince: result.failingSince });
+        stats.activities += 1;
+        if ((registration.failingSince ?? null) === result.failingSince) return;
+        try {
+          await patch(ref, id, registration.token, { failingSince: result.failingSince });
+        } catch (error) {
+          stats.failures += 1;
+          log.warn?.(`poll ${id} failed: ${error?.message ?? error}`);
+        }
         return;
       }
       stats.activities += 1;
