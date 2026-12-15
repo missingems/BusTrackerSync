@@ -13,6 +13,8 @@ function totals(rounds) {
     ltaErrors: sum("ltaErrors"),
     pushes: sum("updates") + sum("ends"),
     pushFailures: sum("failures"),
+    alerts: sum("alerts"),
+    alertFailures: sum("alertFailures"),
     ends: sum("ends"),
     removed: sum("removed"),
   };
@@ -28,7 +30,7 @@ function runUpdate(rounds, { started, finished, error }, increment) {
   };
   if (run.registrations > 0) update[`${hour}/activeRuns`] = increment(1);
   if (error) update[`${hour}/errors`] = increment(1);
-  for (const key of ["rounds", "ltaCalls", "ltaErrors", "pushes", "pushFailures", "ends", "removed"]) {
+  for (const key of ["rounds", "ltaCalls", "ltaErrors", "pushes", "pushFailures", "alerts", "alertFailures", "ends", "removed"]) {
     if (run[key] > 0) update[`${hour}/${key}`] = increment(run[key]);
   }
   return update;

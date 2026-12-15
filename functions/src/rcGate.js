@@ -1,0 +1,30 @@
+const crypto = require("node:crypto");
+
+const HOUR = 3_600_000;
+const LIMIT = 6;
+const SWEEP_AFTER = 15 * 60 * 1000;
+
+function makeRcGate({ store, salt = () => "", now = () => Date.now() }) {
+  const hash = (value) => crypto.createHash("sha256").update(`${salt()}|${value}`).digest("hex").slice(0, 32);
+
+  async function take(key, at) {
+    const bucket = Math.floor(at / HOUR);
+    let allowed = false;
+    await store().child(key).transaction((current) => {
+      allowed = false;
+      const used = current?.b === bucket ? current.n : 0;
+      if (used >= LIMIT) return current === null ? null : undefined;
+      allowed = true;
+      return { b: bucket, n: used + 1, createdAt: (bucket + 1) * HOUR - SWEEP_AFTER };
+    });
+    return allowed;
+  }
+
+  return async function allow({ ip, scope }) {
+    const at = now();
+    if (!(await take(`rc:ip:${hash(ip ?? "unknown")}`, at))) return false;
+    return scope ? take(`rc:scope:${hash(scope)}`, at) : true;
+  };
+}
+
+module.exports = { makeRcGate, LIMIT };

@@ -194,6 +194,7 @@ test("disrupted payload", () => {
         body: "HarbourFront – Dhoby Ghaut → Punggol",
       },
       sound: "default",
+      "mutable-content": 1,
       "thread-id": "service-alert-NEL",
     },
     line: "NEL",
@@ -224,6 +225,7 @@ test("back to normal payload", () => {
     aps: {
       alert: { "title-loc-key": "%@ back to normal", "title-loc-args": ["NEL"] },
       sound: "default",
+      "mutable-content": 1,
       "thread-id": "service-alert-NEL",
     },
     line: "NEL",
@@ -313,8 +315,41 @@ test("subscription endpoint rejects bad input and other methods", async () => {
   assert.equal((await call(handler, "DELETE", {})).statusCode, 400);
   assert.equal((await call(handler, "DELETE", undefined)).statusCode, 400);
   assert.equal((await call(handler, "GET")).statusCode, 405);
-  assert.equal((await call(handler, "POST", {})).statusCode, 405);
+  assert.equal((await call(handler, "POST", {})).statusCode, 400);
+  assert.equal((await call(handler, "PATCH", {})).statusCode, 405);
   assert.deepEqual(ref.data, {});
+});
+
+test("a watch registers by POST and is pushed on the watch topic with the same payload", async () => {
+  const ref = memoryRef({});
+  const handler = makeSubscriptionHandler({ ref: () => ref, now: () => 1234 });
+  assert.equal((await call(handler, "PUT", { token: TOKEN_A, environment: "production", lines: ["NEL"] })).statusCode, 204);
+  assert.equal((await call(handler, "POST", { token: TOKEN_B, environment: "production", lines: ["NEL"] })).statusCode, 204);
+  assert.equal("watch" in ref.data[idA], false);
+  assert.equal(ref.data[idB].watch, true);
+
+  const h = harness({ subscribers: ref.data });
+  await h.run(alerts(nel()));
+  assert.equal(h.calls.length, 2);
+  const phone = h.calls.find((push) => push.token === TOKEN_A);
+  const watch = h.calls.find((push) => push.token === TOKEN_B);
+  assert.equal(phone.watch, false);
+  assert.equal(watch.watch, true);
+  assert.deepEqual(watch.payload, phone.payload);
+  assert.deepEqual(watch.headers, phone.headers);
+
+  assert.equal((await call(handler, "PUT", { token: TOKEN_B, environment: "production", lines: ["NEL"] })).statusCode, 204);
+  assert.equal("watch" in ref.data[idB], false);
+});
+
+test("APNs sends watch alerts on the watch app topic", async (t) => {
+  const requests = fakeHTTP2(t);
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256", privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+  const apns = new APNs({ key: privateKey, keyId: "KEYAW", teamId: "TEAMAW", topic: "sg.com.example.App.push-type.liveactivity" });
+  await apns.send({ token: "ab".repeat(32), environment: "sandbox", payload: { aps: {} }, priority: 10, pushType: "alert", watch: true });
+  apns.close();
+  assert.equal(requests[0].headers["apns-topic"], "sg.com.example.App.watchkitapp");
+  assert.equal(requests[0].headers["apns-push-type"], "alert");
 });
 
 test("a new disruption notifies subscribers of that line only", async () => {
@@ -992,4 +1027,52 @@ test("a send that throws is treated as a retryable failure", async () => {
   });
   assert.deepEqual(result.failures, { "socket closed": 1 });
   assert.deepEqual(h.stateRef.data.NEL.pending, { [idA]: true });
+});
+
+test("service alert pushes are mutable and carry the line code at the top level", () => {
+  const { disruptions } = parseAlerts(alerts(nel()));
+  const down = disruptedPayload(disruptions.NEL);
+  assert.equal(down.aps["mutable-content"], 1);
+  assert.equal(down.line, "NEL");
+  assert.equal(normalPayload("NEL").aps["mutable-content"], 1);
+  assert.equal(normalPayload("NEL").line, "NEL");
+  assert.ok(Buffer.byteLength(JSON.stringify(down)) < 1000);
+});
+
+test("every service alert send carries the 5 s per-request timeout", async () => {
+  const h = harness({ subscribers: { [idA]: subscriber(TOKEN_A, ["NEL"]), [idB]: { ...subscriber(TOKEN_B, ["NEL"]), watch: true } } });
+  await h.run(alerts(nel()));
+  assert.equal(h.calls.length, 2);
+  assert.deepEqual(h.calls.map((push) => push.timeout), [5000, 5000]);
+});
+
+test("a hung APNs stream cannot hold a service alert run past its send timeout", async (t) => {
+  t.mock.method(http2, "connect", () => {
+    const session = new EventEmitter();
+    session.closed = false;
+    session.destroyed = false;
+    session.close = () => { session.closed = true; };
+    session.request = () => {
+      const request = new EventEmitter();
+      request.setEncoding = () => {};
+      request.setTimeout = (ms, callback) => { setTimeout(callback, ms).unref(); };
+      request.close = () => {};
+      request.end = () => {};
+      return request;
+    };
+    return session;
+  });
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "P-256", privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+  const apns = new APNs({ key: privateKey, keyId: "KEYHUNG", teamId: "TEAMHUNG", topic: "sg.com.example.App.push-type.liveactivity" });
+  const h = harness({ subscribers: { [idA]: subscriber(TOKEN_A, ["NEL"]) } });
+  const started = Date.now();
+  const result = await tick({
+    fetchAlerts: async () => alerts(nel()),
+    stateRef: h.stateRef, subscribersRef: h.subscribersRef, apns, now: () => SGT_NOON, log: silent, sendTimeout: 30,
+  });
+  apns.close();
+  assert.ok(Date.now() - started < 1000);
+  assert.deepEqual(result.failures, { timeout: 1 });
+  assert.equal(result.removed, 0);
+  assert.ok(h.subscribersRef.data[idA]);
 });

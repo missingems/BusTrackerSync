@@ -7,6 +7,7 @@ const APP_LINES = ["NSL", "EWL", "NEL", "CCL", "DTL", "TEL", "BPL", "SKL", "PGL"
 const ALIASES = { STL: "SKL", SLRT: "SKL", PTL: "PGL", PLRT: "PGL", CEL: "CCL", CGL: "EWL" };
 const TOKEN = /^[0-9a-f]{64,160}$/;
 const SEND_CONCURRENCY = 16;
+const SEND_TIMEOUT = 5000;
 const MAX_PER_LINE = 5000;
 const CLEAR_RUNS = 2;
 const PROVIDER_TOKEN_REASONS = ["InvalidProviderToken", "ExpiredProviderToken"];
@@ -123,7 +124,7 @@ function disruptedPayload(disruption) {
     alert.body = disruption.direction ? `${route} → ${disruption.direction}` : route;
   }
   return {
-    aps: { alert, sound: "default", "thread-id": `service-alert-${disruption.line}` },
+    aps: { alert, sound: "default", "mutable-content": 1, "thread-id": `service-alert-${disruption.line}` },
     line: disruption.line,
     kind: "disrupted",
   };
@@ -134,6 +135,7 @@ function normalPayload(line) {
     aps: {
       alert: { "title-loc-key": "%@ back to normal", "title-loc-args": [line] },
       sound: "default",
+      "mutable-content": 1,
       "thread-id": `service-alert-${line}`,
     },
     line,
@@ -173,7 +175,7 @@ function makeSubscriptionHandler({ ref, now = () => Date.now() }) {
       await ref().child(subscriberId(token)).remove();
       return response.status(204).end();
     }
-    if (request.method !== "PUT") return response.status(405).end();
+    if (request.method !== "PUT" && request.method !== "POST") return response.status(405).end();
     const subscription = parseSubscription(request.body);
     if (!subscription) return response.status(400).send("bad subscription");
     const child = ref().child(subscriberId(subscription.token));
@@ -186,6 +188,7 @@ function makeSubscriptionHandler({ ref, now = () => Date.now() }) {
       environment: subscription.environment,
       lines: subscription.lines,
       quiet: subscription.quiet,
+      ...(request.method === "POST" ? { watch: true } : {}),
       updatedAt: now(),
     });
     return response.status(204).end();
@@ -198,7 +201,7 @@ function readSubscribers(value) {
     if (!record || !parseToken(record.token) || !["sandbox", "production"].includes(record.environment)) continue;
     const lines = Array.isArray(record.lines) ? record.lines.filter((line) => APP_LINES.includes(line)) : [];
     if (lines.length === 0) continue;
-    subscribers[id] = { token: record.token, environment: record.environment, lines, quiet: record.quiet ?? null };
+    subscribers[id] = { token: record.token, environment: record.environment, lines, quiet: record.quiet ?? null, watch: record.watch === true };
   }
   return subscribers;
 }
@@ -378,7 +381,7 @@ async function fetchServiceAlerts(accountKey) {
   return response.json();
 }
 
-async function tick({ fetchAlerts, stateRef, subscribersRef, apns, now = () => Date.now(), log = console, limit = MAX_PER_LINE }) {
+async function tick({ fetchAlerts, stateRef, subscribersRef, apns, now = () => Date.now(), log = console, limit = MAX_PER_LINE, sendTimeout = SEND_TIMEOUT }) {
   let body;
   try {
     body = await fetchAlerts();
@@ -414,6 +417,8 @@ async function tick({ fetchAlerts, stateRef, subscribersRef, apns, now = () => D
         pushType: "alert",
         headers: send.headers,
         id: send.id,
+        watch: subscriber.watch,
+        timeout: sendTimeout,
       });
     } catch (error) {
       responses[index] = { status: 0, reason: error.message };

@@ -2,11 +2,18 @@ function snapshot(entries) {
   return { val: () => (entries.length ? structuredClone(Object.fromEntries(entries)) : null) };
 }
 
+function view(value) {
+  return { val: () => (value === undefined ? null : structuredClone(value)), exists: () => value !== undefined };
+}
+
 function query(ref, key, filter = () => true, limit = Infinity) {
   const rank = (value) => (value == null ? -Infinity : value);
+  const narrow = (extra) => (value) => filter(value) && extra(value);
   return {
-    endAt: (end) => query(ref, key, (value) => rank(value) <= end, limit),
-    startAfter: (start) => query(ref, key, (value) => value != null && value > start, limit),
+    endAt: (end) => query(ref, key, narrow((value) => rank(value) <= end), limit),
+    startAt: (start) => query(ref, key, narrow((value) => value != null && value >= start), limit),
+    startAfter: (start) => query(ref, key, narrow((value) => value != null && value > start), limit),
+    equalTo: (value) => query(ref, key, narrow((child) => child === value), limit),
     limitToFirst: (count) => query(ref, key, filter, count),
     async get() {
       const entries = Object.entries(ref.data)
@@ -18,9 +25,10 @@ function query(ref, key, filter = () => true, limit = Infinity) {
   };
 }
 
-function memoryRef(data) {
+function memoryRef(data, { nullFirst = false } = {}) {
   const ref = {
     data,
+    nullFirst,
     async get() {
       return snapshot(Object.entries(ref.data));
     },
@@ -43,13 +51,20 @@ function memoryRef(data) {
         set: async (value) => {
           ref.data[id] = structuredClone(value);
         },
+        update: async (values) => {
+          ref.data[id] = { ...(ref.data[id] ?? {}), ...structuredClone(values) };
+        },
         remove: async () => delete ref.data[id],
         transaction: async (update) => {
           await ref.beforeWrite?.(id);
-          const result = update(ref.data[id] ? structuredClone(ref.data[id]) : null);
-          if (result === undefined) return;
+          const current = ref.data[id] ? structuredClone(ref.data[id]) : null;
+          let result = ref.nullFirst ? update(null) : undefined;
+          if (!ref.nullFirst || (result !== undefined && current !== null)) result = update(current);
+          if (result === undefined) return { committed: false, snapshot: view(ref.data[id]) };
           if (result === null) delete ref.data[id];
           else ref.data[id] = result;
+          await ref.afterWrite?.(id);
+          return { committed: true, snapshot: view(ref.data[id]) };
         },
       };
     },

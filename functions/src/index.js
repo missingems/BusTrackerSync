@@ -5,12 +5,19 @@ const { onRequest } = require("firebase-functions/v2/https");
 const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { defineSecret, defineString, defineInt } = require("firebase-functions/params");
 const { APNs, RecordingAPNs } = require("./apns");
-const { pollFor, pollRound } = require("./poller");
-const { proOwner } = require("./entitlement");
+const { pollFor, pollRound, fetchStop } = require("./poller");
+const { proOwner, proCheck, makeProStatus } = require("./entitlement");
+const { makeRcGate } = require("./rcGate");
 const { claim } = require("./owners");
 const { makeOpsHandler } = require("./ops");
 const { recordRun } = require("./stats");
 const { makeSubscriptionHandler, fetchServiceAlerts, tick } = require("./serviceAlerts");
+const { fetchForecast, refreshForecasts, makeForecastHandler } = require("./crowdForecast");
+const { makeStartHandler } = require("./watchStart");
+const { makeAILinkHandler, makeRevoke, sweep } = require("./aiLink");
+const { makeCatalogue, fetchBusStops } = require("./aiStops");
+const { pollAIRules } = require("./aiRules");
+const { alertFields, stopAlertFields } = require("./alertFields");
 
 initializeApp();
 
@@ -23,6 +30,17 @@ const APNS_TOPIC = defineString("APNS_TOPIC", { default: "sg.com.missingems.SGBu
 const POLL_SECONDS = defineInt("POLL_SECONDS", { default: 20 });
 const OPS_SECRET = defineSecret("OPS_SECRET");
 const OPS_ORIGINS = defineString("OPS_ORIGINS", { default: "https://missingems.github.io" });
+const AI_LINK_SECRET = defineSecret("AI_LINK_SECRET");
+const AI_WORKER_URL = defineString("AI_WORKER_URL", { default: "" });
+const AI_REMINDERS = defineString("AI_REMINDERS", { default: "off" });
+const REVENUECAT_SECRET = process.env.AI_REVENUECAT === "on" ? defineSecret("REVENUECAT_SECRET") : null;
+const revenueCatKey = () => {
+  try {
+    return REVENUECAT_SECRET?.value() ?? "";
+  } catch {
+    return "";
+  }
+};
 
 const emulated = process.env.FUNCTIONS_EMULATOR === "true";
 const activities = () => getDatabase().ref("liveActivities");
@@ -30,6 +48,29 @@ const owners = () => getDatabase().ref("liveActivityOwners");
 const pollStats = () => getDatabase().ref("liveActivityStats");
 const alertSubscribers = () => getDatabase().ref("serviceAlertSubscribers");
 const alertState = () => getDatabase().ref("serviceAlertState");
+const crowdForecasts = () => getDatabase().ref("crowdForecast");
+const starters = () => getDatabase().ref("liveActivityStarters");
+const aiLinks = () => getDatabase().ref("aiLinks");
+const aiPairing = () => getDatabase().ref("aiPairing");
+const aiRules = () => getDatabase().ref("aiRules");
+const aiProStatus = makeProStatus({
+  secret: revenueCatKey,
+  allow: makeRcGate({
+    store: aiPairing,
+    salt: () => {
+      try {
+        return AI_LINK_SECRET.value();
+      } catch {
+        return "";
+      }
+    },
+  }),
+});
+const aiStops = makeCatalogue({
+  store: () => getDatabase().ref("aiStops"),
+  sequences: () => getDatabase().ref("serviceStops"),
+  fetchStops: () => fetchBusStops(LTA_ACCOUNT_KEY.value()),
+});
 
 async function record(rounds, started, error) {
   try {
@@ -66,21 +107,39 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
   const stop = request.body?.kind === "stop";
   const valid = ID.test(id ?? "") && TOKEN.test(token ?? "") && STOP.test(stopCode ?? "") && ["sandbox", "production"].includes(environment)
     && (stop ? Number.isFinite(expires) : SERVICE.test(service ?? "") && Number.isFinite(tracked) && Number.isFinite(since));
-  if (!valid) return response.status(400).send("bad registration");
-  const owner = emulated ? null : await proOwner(transaction);
-  if (!emulated && !owner) return response.status(403).send("not pro");
+  if (!valid) {
+    const failed = [
+      ID.test(id ?? "") ? null : "id",
+      TOKEN.test(token ?? "") ? null : "token",
+      STOP.test(stopCode ?? "") ? null : "stopCode",
+      ["sandbox", "production"].includes(environment) ? null : "environment",
+    ].filter(Boolean);
+    console.warn(`Registration refused 400 ${stop ? "stop" : "bus"}: ${failed.length ? failed.join(",") : "fields"}`);
+    return response.status(400).send("bad registration");
+  }
+  const check = emulated ? { owner: null } : await proCheck(transaction);
+  const owner = check.owner;
+  if (!emulated && !owner) {
+    console.warn(`Registration refused 403 ${stop ? "stop" : "bus"} ${environment}: ${check.reason}`);
+    return response.status(403).send("not pro");
+  }
   if (owner) await claim(owners(), activities(), owner, id);
 
   const ref = activities().child(id);
   const existing = (await ref.get()).val();
   const now = Date.now();
   const createdAt = existing?.createdAt ?? now;
+  const stopFields = stop ? stopAlertFields(request.body) : null;
+  const busFields = stop ? null : alertFields(request.body);
+  const resetStopAlerts = stop && existing && (existing.alertWindow ?? null) !== (stopFields.alertWindow ?? null);
   await ref.update(stop ? {
     kind: "stop",
     token,
     stopCode,
     environment,
     expires: Math.round(expires * 1000),
+    ...stopFields,
+    ...(resetStopAlerts ? { stopAlerts: null } : {}),
     createdAt,
     updatedAt: now,
     replaced: null,
@@ -89,17 +148,19 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
     service,
     stopCode,
     environment,
-    tracked: existing?.last && existing.token === token ? existing.tracked : Math.round(tracked * 1000),
+    tracked: existing?.last && existing.token === token && (existing.visit ?? null) === busFields.visit ? existing.tracked : Math.round(tracked * 1000),
     since: Math.round(since * 1000),
+    ...busFields,
     createdAt,
     updatedAt: now,
     replaced: null,
   });
+  console.info(`Registration accepted ${stop ? "stop" : "bus"} ${environment}${existing ? " again" : ""}`);
   return response.status(204).end();
 });
 
 exports.pollLiveActivities = onSchedule(
-  { region: REGION, schedule: "every 1 minutes", timeoutSeconds: 60, maxInstances: 1, secrets: [LTA_ACCOUNT_KEY, APNS_KEY] },
+  { region: REGION, schedule: "every 1 minutes", timeoutSeconds: 60, maxInstances: 1, cpu: "gcf_gen1", secrets: [LTA_ACCOUNT_KEY, APNS_KEY] },
   async () => {
     const apns = makeAPNs();
     const started = Date.now();
@@ -135,7 +196,7 @@ if (emulated) {
 exports.serviceAlerts = onRequest({ region: REGION, maxInstances: 5 }, makeSubscriptionHandler({ ref: alertSubscribers }));
 
 exports.pollServiceAlerts = onSchedule(
-  { region: REGION, schedule: "every 1 minutes", timeoutSeconds: 60, maxInstances: 1, secrets: [LTA_ACCOUNT_KEY, APNS_KEY] },
+  { region: REGION, schedule: "every 1 minutes", timeoutSeconds: 60, maxInstances: 1, cpu: "gcf_gen1", secrets: [LTA_ACCOUNT_KEY, APNS_KEY] },
   async () => {
     const apns = makeAPNs("serviceAlertPushes");
     try {
@@ -170,6 +231,86 @@ if (emulated) {
     }
   });
 }
+
+exports.crowdForecast = onRequest({ region: REGION, maxInstances: 10 }, makeForecastHandler({ ref: crowdForecasts() }));
+
+exports.pollCrowdForecast = onSchedule(
+  { region: REGION, schedule: "every 15 minutes", timeZone: "Asia/Singapore", timeoutSeconds: 300, maxInstances: 1, secrets: [LTA_ACCOUNT_KEY] },
+  async () => {
+    const result = await refreshForecasts({
+      ref: crowdForecasts(),
+      fetchBody: (line) => fetchForecast(line, LTA_ACCOUNT_KEY.value()),
+    });
+    if (result.fresh.length || result.failed.length) console.log(JSON.stringify(result));
+  },
+);
+
+if (emulated) {
+  exports.pollCrowdForecastNow = onRequest({ region: REGION, secrets: [LTA_ACCOUNT_KEY] }, async (request, response) => {
+    response.json(await refreshForecasts({
+      ref: crowdForecasts(),
+      fetchBody: (line) => fetchForecast(line, LTA_ACCOUNT_KEY.value()),
+    }));
+  });
+}
+
+exports.liveActivityStart = onRequest(
+  { region: REGION, maxInstances: 5, secrets: [LTA_ACCOUNT_KEY, APNS_KEY, AI_LINK_SECRET, ...(REVENUECAT_SECRET ? [REVENUECAT_SECRET] : [])] },
+  makeStartHandler({
+    starters,
+    owners,
+    activities,
+    proOwner,
+    proStatus: aiProStatus,
+    fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
+    makeAPNs: () => makeAPNs(),
+    emulated,
+  }),
+);
+
+const aiRevoke = makeRevoke({ url: () => AI_WORKER_URL.value(), secret: () => AI_LINK_SECRET.value() });
+
+exports.aiLink = onRequest(
+  { region: REGION, maxInstances: 10, secrets: [LTA_ACCOUNT_KEY, APNS_KEY, AI_LINK_SECRET, ...(REVENUECAT_SECRET ? [REVENUECAT_SECRET] : [])] },
+  makeAILinkHandler({
+    links: aiLinks,
+    pairings: aiPairing,
+    starters,
+    proOwner,
+    proStatus: aiProStatus,
+    stops: aiStops,
+    ruleIndex: aiRules,
+    fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
+    makeAPNs: () => makeAPNs(),
+    revoke: aiRevoke,
+    secret: () => AI_LINK_SECRET.value(),
+    reminders: () => AI_REMINDERS.value() === "on",
+    emulated,
+  }),
+);
+
+exports.pollAILeaveRules = onSchedule(
+  { region: REGION, schedule: "every 1 minutes", timeoutSeconds: 55, maxInstances: 1, secrets: [LTA_ACCOUNT_KEY, APNS_KEY] },
+  async () => {
+    const result = await pollAIRules({
+      enabled: () => AI_REMINDERS.value() === "on",
+      links: aiLinks,
+      ruleIndex: aiRules,
+      fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
+      makeAPNs: () => makeAPNs(),
+      emulated,
+    });
+    if (!result.skipped && (result.due || result.fired || result.removed || result.failed)) console.log(JSON.stringify(result));
+  },
+);
+
+exports.sweepAILinks = onSchedule(
+  { region: REGION, schedule: "every 60 minutes", timeoutSeconds: 120, maxInstances: 1, secrets: [AI_LINK_SECRET] },
+  async () => {
+    const result = await sweep({ links: aiLinks, pairings: aiPairing, ruleIndex: aiRules, revoke: aiRevoke });
+    if (Object.values(result).some(Boolean)) console.log(JSON.stringify(result));
+  },
+);
 
 exports.ops = onRequest(
   { region: REGION, maxInstances: 2, cors: false, secrets: [OPS_SECRET, LTA_ACCOUNT_KEY] },

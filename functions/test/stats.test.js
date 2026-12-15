@@ -14,7 +14,7 @@ test("hour keys are UTC hours", () => {
 
 test("an idle run still records a heartbeat and prunes the bucket from 48 h ago", () => {
   const update = runUpdate([round()], { started, finished: started + 120 }, increment);
-  assert.deepEqual(update.last, { at: started + 120, runMs: 120, rounds: 1, registrations: 0, ltaCalls: 0, ltaErrors: 0, pushes: 0, pushFailures: 0, ends: 0, removed: 0, error: null });
+  assert.deepEqual(update.last, { at: started + 120, runMs: 120, rounds: 1, registrations: 0, ltaCalls: 0, ltaErrors: 0, pushes: 0, pushFailures: 0, alerts: 0, alertFailures: 0, ends: 0, removed: 0, error: null });
   assert.deepEqual(update["hours/2026111508/runs"], { increment: 1 });
   assert.equal(update["hours/2026111308"], null);
   assert.equal("hours/2026111508/activeRuns" in update, false);
@@ -31,6 +31,15 @@ test("an active run adds its LTA calls, pushes and failures to the hour", () => 
   assert.deepEqual(update["hours/2026111508/pushFailures"], { increment: 1 });
   assert.deepEqual(update["hours/2026111508/activeRuns"], { increment: 1 });
   assert.deepEqual(update["hours/2026111508/errors"], { increment: 1 });
+});
+
+test("alerts sent and alert failures are part of the totals and the hour", () => {
+  const update = runUpdate([round({ registrations: 1, alerts: 2 }), round({ registrations: 1, alerts: 1, alertFailures: 1 })], { started, finished: started }, increment);
+  assert.equal(update.last.alerts, 3);
+  assert.equal(update.last.alertFailures, 1);
+  assert.deepEqual(update["hours/2026111508/alerts"], { increment: 3 });
+  assert.deepEqual(update["hours/2026111508/alertFailures"], { increment: 1 });
+  assert.equal("hours/2026111508/pushes" in update, false);
 });
 
 test("recordRun keeps the hour's peak registrations", async () => {
