@@ -137,16 +137,34 @@ test("an empty board waits out the blank tolerance, then ends and removes the st
   assert.deepEqual(ref.data, {});
 });
 
-test("LTA down until the activity would go stale ends it instead", async () => {
+test("LTA down: the last polled times are re-sent before the stale date, departed buses drop, and it ends after 5 minutes", async () => {
   const ref = memoryRef({ s: stop(pushed(now - 120_000)) });
   const pushes = [];
   const options = { ref, accountKey: "k", apns: { send: async (push) => { pushes.push(push); return { status: 200 }; } }, fetcher: async () => { throw new Error("LTA 503 for 83139"); }, log: {} };
   await pollRound({ ...options, now: () => now });
   assert.equal(pushes.length, 0);
+  assert.equal(ref.data.s.failingSince, now);
   await pollRound({ ...options, now: () => now + 30_000 });
   assert.equal(pushes.length, 1);
-  assert.equal(pushes[0].payload.aps.event, "end");
+  assert.equal(pushes[0].payload.aps.event, "update");
+  assert.equal(pushes[0].priority, 10);
+  assert.deepEqual(pushes[0].payload.aps["content-state"].arrivals.map((entry) => [entry.service, entry.time]), [["15", appleDate(now + 130_000)], ["43", appleDate(now + 300_000)], ["15", appleDate(now + 900_000)]]);
+  assert.equal(ref.data.s.lastPushAt, now + 30_000);
+  assert.equal(ref.data.s.failingSince, now);
+  await pollRound({ ...options, now: () => now + 180_000 });
+  assert.equal(pushes.length, 2);
+  assert.deepEqual(pushes[1].payload.aps["content-state"].arrivals.map((entry) => entry.service), ["43", "15"]);
+  await pollRound({ ...options, now: () => now + 300_000 });
+  assert.equal(pushes.length, 3);
+  assert.equal(pushes[2].payload.aps.event, "end");
   assert.deepEqual(ref.data, {});
+});
+
+test("LTA coming back clears the outage, so a later outage gets its full 5 minutes", async () => {
+  const ref = memoryRef({ s: stop(pushed(now - 20_000, { failingSince: now - 200_000 })) });
+  const options = { ref, accountKey: "k", apns: { send: async () => ({ status: 200 }) }, log: {} };
+  await pollRound({ ...options, fetcher: async () => board, now: () => now });
+  assert.equal(ref.data.s.failingSince ?? null, null);
 });
 
 test("ends at its expiry, and never lives past 30 minutes", () => {

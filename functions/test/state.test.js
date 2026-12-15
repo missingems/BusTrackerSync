@@ -144,16 +144,33 @@ test("a blanked bus with no push for nearly the stale window ends instead of goi
   assert.equal(next(registration({ last: { blank: true }, lastPushAt: now - 140_000 }), undefined, now).action, "none");
 });
 
-test("LTA down until a bus activity would go stale ends it; a fresher one waits", async () => {
-  const last = { arrival: now + 300_000, following: null, load: "SEA", vehicle: "SD" };
+test("LTA down: a bus activity keeps its last polled times before the stale date and ends after 5 minutes", async () => {
+  const last = { arrival: now + 300_000, following: now + 900_000, third: null, stopsAway: 4, load: "SEA", vehicle: "SD" };
   const ref = memoryRef({ quiet: registration({ last, lastPushAt: now - 150_000 }), fresh: registration({ last, lastPushAt: now - 60_000 }) });
+  const pushes = [];
+  const options = { ref, accountKey: "k", apns: { send: async (push) => { pushes.push(push); return { status: 200 }; } }, fetcher: async () => { throw new Error("LTA 503 for 83139"); }, log: {} };
+  await pollRound({ ...options, now: () => now });
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0].id, "quiet");
+  assert.equal(pushes[0].payload.aps.event, "update");
+  const state = pushes[0].payload.aps["content-state"];
+  assert.equal(state.arrival, appleDate(now + 300_000));
+  assert.equal(state.following, appleDate(now + 900_000));
+  assert.equal(state.stopsAway, undefined);
+  assert.equal(ref.data.fresh.failingSince, now);
+  assert.equal(ref.data.quiet.failingSince, now);
+  await pollRound({ ...options, now: () => now + 300_000 });
+  assert.ok(pushes.slice(1).every((push) => push.payload.aps.event === "end"));
+  assert.deepEqual(Object.keys(ref.data), []);
+});
+
+test("LTA down after the bus was due ends the activity rather than guessing", async () => {
+  const ref = memoryRef({ a: registration({ tracked: now - 90_000, last: { arrival: now - 90_000, following: null, load: "SEA", vehicle: "SD" }, lastPushAt: now - 150_000 }) });
   const pushes = [];
   await pollRound({ ref, accountKey: "k", apns: { send: async (push) => { pushes.push(push); return { status: 200 }; } }, fetcher: async () => { throw new Error("LTA 503 for 83139"); }, now: () => now, log: {} });
   assert.equal(pushes.length, 1);
-  assert.equal(pushes[0].id, "quiet");
   assert.equal(pushes[0].payload.aps.event, "end");
-  assert.equal(pushes[0].payload.aps["dismissal-date"], now / 1000);
-  assert.deepEqual(Object.keys(ref.data), ["fresh"]);
+  assert.deepEqual(ref.data, {});
 });
 
 test("a start request with no bus is still refused, not blanked", () => {

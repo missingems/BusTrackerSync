@@ -1,4 +1,4 @@
-const { next, nextStop, arrivalAlert, stopArrivalAlert, mergedService, endedWithoutData } = require("./state");
+const { next, nextStop, arrivalAlert, stopArrivalAlert, mergedService, withoutData } = require("./state");
 const { payloadFor, arrivalPayload, arrivalHeaders, stopArrivalPayload, stopArrivalHeaders, isGone } = require("./apns");
 
 const LTA_URL = "https://datamall2.mytransport.sg/ltaodataservice/v3/BusArrival";
@@ -184,13 +184,16 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
     await Promise.all(entries.map(async ([id, registration]) => {
       const at = now();
       const stop = registration.kind === "stop";
-      const outage = endedWithoutData(registration, at);
-      if (services === null && !outage) return;
+      const fetched = services !== null;
+      const service = stop || !fetched ? null : mergedService(services, registration.service);
+      const result = !fetched ? withoutData(registration, at) : stop ? nextStop(registration, services, at) : next(registration, service, at);
+      if (!fetched && result.action === "none") {
+        if ((registration.failingSince ?? null) !== result.failingSince) await patch(ref, id, registration.token, { failingSince: result.failingSince });
+        return;
+      }
       stats.activities += 1;
-      const service = stop || services === null ? null : mergedService(services, registration.service);
-      const result = services === null ? outage : stop ? nextStop(registration, services, at) : next(registration, service, at);
-      const fire = !stop && result.action !== "end" ? await commitArrivalAlert({ ref, id, registration, service, at, stats, log }) : null;
-      const stopFire = stop && result.action !== "end" ? await commitStopArrivalAlert({ ref, id, registration, services, at, stats, log }) : null;
+      const fire = fetched && !stop && result.action !== "end" ? await commitArrivalAlert({ ref, id, registration, service, at, stats, log }) : null;
+      const stopFire = fetched && stop && result.action !== "end" ? await commitStopArrivalAlert({ ref, id, registration, services, at, stats, log }) : null;
       if ((fire || stopFire) && result.action === "none" && at - (registration.lastPushAt ?? 0) >= PROBE_AFTER) result.action = "update";
       const sendAlert = () => {
         if (fire) return Promise.resolve().then(() => sendArrivalAlert({ ref, id, registration, service, fire, at, apns, stats, log, timeout: alertTimeout }));
@@ -204,11 +207,14 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
         if (result.action === "none") {
           alert = sendAlert();
           due(nextPollAt ?? at);
+          const recovered = registration.failingSince != null ? { failingSince: null } : {};
           if (stop) {
             const blankSince = result.blankSince ?? null;
-            if (nextPollAt !== (registration.nextPollAt ?? null) || blankSince !== (registration.blankSince ?? null)) await patch(ref, id, registration.token, { nextPollAt, blankSince });
+            if (nextPollAt !== (registration.nextPollAt ?? null) || blankSince !== (registration.blankSince ?? null) || registration.failingSince != null) await patch(ref, id, registration.token, { nextPollAt, blankSince, ...recovered });
           } else if (result.tracked && (nextPollAt || registration.nextPollAt || result.tracked !== registration.tracked || (result.served ?? 0) !== (registration.served ?? 0) || followingMoved(result, registration))) {
-            await patch(ref, id, registration.token, { tracked: result.tracked, trackedFollowing: result.following ?? null, served: result.served ?? 0, nextPollAt });
+            await patch(ref, id, registration.token, { tracked: result.tracked, trackedFollowing: result.following ?? null, served: result.served ?? 0, nextPollAt, ...recovered });
+          } else if (registration.failingSince != null) {
+            await patch(ref, id, registration.token, recovered);
           }
           return;
         }
@@ -247,7 +253,7 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
         }
         stats.updates += 1;
         due(nextPollAt ?? at);
-        const saved = stop ? { last: result.last, blankSince: null } : { tracked: result.tracked, trackedFollowing: result.following ?? null, served: result.served ?? 0, last: result.last };
+        const saved = stop ? { last: result.last, blankSince: null, failingSince: result.failingSince ?? null } : { failingSince: result.failingSince ?? null, tracked: result.tracked, trackedFollowing: result.following ?? null, served: result.served ?? 0, last: result.last };
         await patch(ref, id, registration.token, { ...saved, lastPushAt: at, nextPollAt });
       } catch (error) {
         stats.failures += 1;

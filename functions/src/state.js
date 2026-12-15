@@ -7,6 +7,8 @@ const ARRIVED_WINDOW = 60_000;
 const LINGERING = 120_000;
 const STALE_AFTER = 180_000;
 const STALE_MARGIN = 30_000;
+const OUTAGE_LIMIT = 5 * 60_000;
+const SHOWN_AFTER_DUE = 60_000;
 const MAX_LIFETIME = 30 * 60_000;
 const REPUSH_EVERY = 120_000;
 const SHIFT_THRESHOLD = 10_000;
@@ -158,15 +160,45 @@ function stopOver(registration, now) {
 
 function endedWithoutData(registration, now) {
   if (registration.kind === "stop") {
-    const over = stopOver(registration, now) || nearlyStale(registration, now);
-    return over ? { action: "end", contentState: stopState([]), dismissalDate: now } : null;
+    return stopOver(registration, now) ? { action: "end", contentState: stopState([]), dismissalDate: now } : null;
   }
-  if (!busOver(registration, now) && !nearlyStale(registration, now)) return null;
+  if (!busOver(registration, now)) return null;
   return {
     action: "end",
     tracked: registration.tracked,
     contentState: contentState({ since: registration.since, hasArrived: false }),
     dismissalDate: now,
+  };
+}
+
+function withoutData(registration, now) {
+  const over = endedWithoutData(registration, now);
+  if (over) return over;
+  const failingSince = registration.failingSince ?? now;
+  const quit = registration.kind === "stop"
+    ? { action: "end", contentState: stopState([]), dismissalDate: now }
+    : { action: "end", tracked: registration.tracked, contentState: contentState({ since: registration.since, hasArrived: false }), dismissalDate: now };
+  if (now - failingSince >= OUTAGE_LIMIT) return quit;
+  if (!nearlyStale(registration, now)) return { action: "none", failingSince };
+
+  if (registration.kind === "stop") {
+    const kept = storedArrivals(registration.last).filter(({ time }) => time >= now - DEPARTED_AFTER && time - now <= STOP_WINDOW);
+    if (kept.length === 0) return quit;
+    return { action: "update", urgent: true, failingSince, last: kept, contentState: stopState(kept), staleDate: staleDate(now) };
+  }
+
+  const last = registration.last;
+  if (!last || last.blank === true || last.arrival == null || last.arrival < now - SHOWN_AFTER_DUE) return quit;
+  return {
+    action: "update",
+    urgent: true,
+    failingSince,
+    tracked: registration.tracked,
+    following: registration.trackedFollowing ?? null,
+    served: registration.served ?? 0,
+    last,
+    contentState: contentState({ arrival: last.arrival, following: last.following, third: last.third, load: last.load, vehicle: last.vehicle, since: Math.min(registration.since, last.arrival), hasArrived: false }),
+    staleDate: staleDate(now),
   };
 }
 
@@ -561,4 +593,4 @@ function stopArrivalAlert(registration, services, now) {
   return { stopAlerts, fire, changed };
 }
 
-module.exports = { arrivals, mergedService, endedWithoutData, nearlyStale, STALE_AFTER, STALE_MARGIN, BLANK_TOLERANCE, BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, stopArrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, STOP_ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
+module.exports = { arrivals, mergedService, endedWithoutData, withoutData, OUTAGE_LIMIT, nearlyStale, STALE_AFTER, STALE_MARGIN, BLANK_TOLERANCE, BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, stopArrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, STOP_ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
