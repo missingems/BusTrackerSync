@@ -136,6 +136,26 @@ test("a vanished bus is blanked once and then left alone until a bus is listed a
   assert.equal(next(blanked, { NextBus: { EstimatedArrival: "" } }, now).action, "none");
 });
 
+test("a blanked bus with no push for nearly the stale window ends instead of going stale", () => {
+  const blanked = registration({ last: { blank: true }, lastPushAt: now - 150_000 });
+  const result = next(blanked, undefined, now);
+  assert.equal(result.action, "end");
+  assert.equal(result.dismissalDate, now);
+  assert.equal(next(registration({ last: { blank: true }, lastPushAt: now - 140_000 }), undefined, now).action, "none");
+});
+
+test("LTA down until a bus activity would go stale ends it; a fresher one waits", async () => {
+  const last = { arrival: now + 300_000, following: null, load: "SEA", vehicle: "SD" };
+  const ref = memoryRef({ quiet: registration({ last, lastPushAt: now - 150_000 }), fresh: registration({ last, lastPushAt: now - 60_000 }) });
+  const pushes = [];
+  await pollRound({ ref, accountKey: "k", apns: { send: async (push) => { pushes.push(push); return { status: 200 }; } }, fetcher: async () => { throw new Error("LTA 503 for 83139"); }, now: () => now, log: {} });
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0].id, "quiet");
+  assert.equal(pushes[0].payload.aps.event, "end");
+  assert.equal(pushes[0].payload.aps["dismissal-date"], now / 1000);
+  assert.deepEqual(Object.keys(ref.data), ["fresh"]);
+});
+
 test("a start request with no bus is still refused, not blanked", () => {
   assert.equal(next({ tracked: now + 600_000, since: now, createdAt: now }, undefined, now).action, "none");
 });

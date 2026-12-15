@@ -205,7 +205,8 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
           alert = sendAlert();
           due(nextPollAt ?? at);
           if (stop) {
-            if (nextPollAt !== (registration.nextPollAt ?? null)) await patch(ref, id, registration.token, { nextPollAt });
+            const blankSince = result.blankSince ?? null;
+            if (nextPollAt !== (registration.nextPollAt ?? null) || blankSince !== (registration.blankSince ?? null)) await patch(ref, id, registration.token, { nextPollAt, blankSince });
           } else if (result.tracked && (nextPollAt || registration.nextPollAt || result.tracked !== registration.tracked || (result.served ?? 0) !== (registration.served ?? 0) || followingMoved(result, registration))) {
             await patch(ref, id, registration.token, { tracked: result.tracked, trackedFollowing: result.following ?? null, served: result.served ?? 0, nextPollAt });
           }
@@ -246,7 +247,7 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
         }
         stats.updates += 1;
         due(nextPollAt ?? at);
-        const saved = stop ? { last: result.last } : { tracked: result.tracked, trackedFollowing: result.following ?? null, served: result.served ?? 0, last: result.last };
+        const saved = stop ? { last: result.last, blankSince: null } : { tracked: result.tracked, trackedFollowing: result.following ?? null, served: result.served ?? 0, last: result.last };
         await patch(ref, id, registration.token, { ...saved, lastPushAt: at, nextPollAt });
       } catch (error) {
         stats.failures += 1;

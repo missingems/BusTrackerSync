@@ -6,6 +6,7 @@ const REFERENCE_EPOCH = 978307200;
 const ARRIVED_WINDOW = 60_000;
 const LINGERING = 120_000;
 const STALE_AFTER = 180_000;
+const STALE_MARGIN = 30_000;
 const MAX_LIFETIME = 30 * 60_000;
 const REPUSH_EVERY = 120_000;
 const SHIFT_THRESHOLD = 10_000;
@@ -36,6 +37,10 @@ const FOLLOW = 120_000;
 
 function staleDate(now) {
   return now + STALE_AFTER;
+}
+
+function nearlyStale(registration, now) {
+  return now - (registration.lastPushAt ?? registration.createdAt ?? now) >= STALE_AFTER - STALE_MARGIN;
 }
 
 function nextPollAt(arrival, now) {
@@ -122,6 +127,14 @@ function arrivedEnd(registration, now) {
 }
 
 function vanishedBus(registration, now) {
+  if (registration.token != null && registration.last?.blank === true && nearlyStale(registration, now)) {
+    return {
+      action: "end",
+      tracked: registration.tracked,
+      contentState: contentState({ since: registration.since, hasArrived: false }),
+      dismissalDate: now,
+    };
+  }
   if (registration.token == null || registration.last?.blank === true) return { action: "none" };
   return {
     action: "update",
@@ -145,9 +158,10 @@ function stopOver(registration, now) {
 
 function endedWithoutData(registration, now) {
   if (registration.kind === "stop") {
-    return stopOver(registration, now) ? { action: "end", contentState: stopState([]), dismissalDate: now } : null;
+    const over = stopOver(registration, now) || nearlyStale(registration, now);
+    return over ? { action: "end", contentState: stopState([]), dismissalDate: now } : null;
   }
-  if (!busOver(registration, now)) return null;
+  if (!busOver(registration, now) && !nearlyStale(registration, now)) return null;
   return {
     action: "end",
     tracked: registration.tracked,
@@ -374,8 +388,12 @@ function nextStop(registration, services, now) {
   }
 
   const list = stopArrivals(services, now);
-  if (list.length === 0 && last?.length && now - (lastPushAt ?? 0) < BLANK_TOLERANCE) {
-    return { action: "none", nextPollAt: null };
+  if (list.length === 0) {
+    const blankSince = registration.blankSince ?? now;
+    if (now - blankSince < BLANK_TOLERANCE && !nearlyStale(registration, now)) {
+      return { action: "none", nextPollAt: null, blankSince };
+    }
+    return { action: "end", contentState: stopState([]), dismissalDate: now };
   }
 
   const first = list[0];
@@ -402,6 +420,7 @@ function nextStop(registration, services, now) {
     action: changed || due || ticked || reached ? "update" : "none",
     urgent,
     nextPollAt: poll,
+    blankSince: null,
     last: list,
     contentState: stopState(list),
     staleDate: staleDate(now),
@@ -542,4 +561,4 @@ function stopArrivalAlert(registration, services, now) {
   return { stopAlerts, fire, changed };
 }
 
-module.exports = { arrivals, mergedService, endedWithoutData, BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, stopArrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, STOP_ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
+module.exports = { arrivals, mergedService, endedWithoutData, nearlyStale, STALE_AFTER, STALE_MARGIN, BLANK_TOLERANCE, BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, stopArrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, STOP_ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };

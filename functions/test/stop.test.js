@@ -99,15 +99,54 @@ test("re-pushes every two minutes so the timeline keeps moving", () => {
   assert.equal(nextStop(stop(pushed(now - 120_000)), board, now - 1).action, "update");
 });
 
-test("a blank board is held briefly before it's pushed", () => {
-  assert.equal(nextStop(stop(pushed(now - 30_000)), [], now).action, "none");
-  const result = nextStop(stop(pushed(now - 100_000)), [], now);
-  assert.equal(result.action, "update");
+test("a blank board is held for 90 s, then the activity ends instead of showing an empty stop", () => {
+  const first = nextStop(stop(pushed(now - 30_000)), [], now);
+  assert.equal(first.action, "none");
+  assert.equal(first.blankSince, now);
+  assert.equal(nextStop(stop(pushed(now - 30_000, { blankSince: now - 60_000 })), [], now).action, "none");
+  const result = nextStop(stop(pushed(now - 100_000, { blankSince: now - 90_000 })), [], now);
+  assert.equal(result.action, "end");
+  assert.equal(result.dismissalDate, now);
   assert.deepEqual(result.contentState, { arrivals: [] });
 });
 
-test("an empty board already pushed isn't pushed again every poll", () => {
-  assert.equal(nextStop(stop({ lastPushAt: now - 20_000 }), [], now).action, "none");
+test("no bus within 20 minutes counts as empty, and a bus coming back clears the blank", () => {
+  const far = [{ ServiceNo: "15", Operator: "SBST", NextBus: bus(now + 25 * 60_000) }];
+  assert.equal(nextStop(stop(pushed(now - 30_000, { blankSince: now - 90_000 })), far, now).action, "end");
+  const back = nextStop(stop(pushed(now - 30_000, { blankSince: now - 60_000 })), board, now);
+  assert.equal(back.blankSince, null);
+});
+
+test("a blank board near the stale date ends at once rather than going stale", () => {
+  assert.equal(nextStop(stop(pushed(now - 150_000)), [], now).action, "end");
+});
+
+test("an empty board waits out the blank tolerance, then ends and removes the stop activity", async () => {
+  const ref = memoryRef({ s: stop(pushed(now - 20_000)) });
+  const pushes = [];
+  const options = { ref, accountKey: "k", apns: { send: async (push) => { pushes.push(push); return { status: 200 }; } }, fetcher: async () => [], log: {} };
+  await pollRound({ ...options, now: () => now });
+  assert.equal(pushes.length, 0);
+  assert.equal(ref.data.s.blankSince, now);
+  await pollRound({ ...options, now: () => now + 60_000 });
+  assert.equal(pushes.length, 0);
+  await pollRound({ ...options, now: () => now + 90_000 });
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0].payload.aps.event, "end");
+  assert.equal(pushes[0].priority, 10);
+  assert.deepEqual(ref.data, {});
+});
+
+test("LTA down until the activity would go stale ends it instead", async () => {
+  const ref = memoryRef({ s: stop(pushed(now - 120_000)) });
+  const pushes = [];
+  const options = { ref, accountKey: "k", apns: { send: async (push) => { pushes.push(push); return { status: 200 }; } }, fetcher: async () => { throw new Error("LTA 503 for 83139"); }, log: {} };
+  await pollRound({ ...options, now: () => now });
+  assert.equal(pushes.length, 0);
+  await pollRound({ ...options, now: () => now + 30_000 });
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0].payload.aps.event, "end");
+  assert.deepEqual(ref.data, {});
 });
 
 test("ends at its expiry, and never lives past 30 minutes", () => {
