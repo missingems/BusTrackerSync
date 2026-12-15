@@ -410,14 +410,15 @@ test("a bus dropped from the feed long before its time is not counted as served"
   assert.equal(result.served, 0);
 });
 
-test("two buses already served end the activity even when the third has not arrived", () => {
+test("two buses already served end the activity even when the third has not arrived, showing the next bus", () => {
   const registered = registration({ tracked: now - 40_000, trackedFollowing: now + 300_000, served: 1, since: now - 900_000, last: { arrival: now - 40_000, following: now + 300_000, load: "SDA", vehicle: "DD" } });
   const result = next(registered, { NextBus: bus(now + 310_000), NextBus2: bus(now + 900_000) }, now);
   assert.equal(result.action, "end");
   assert.equal(result.contentState.hasArrived, true);
   assert.equal(result.contentState.arrival, appleDate(now - 40_000));
   assert.equal(result.contentState.load, "SDA");
-  assert.equal("following" in result.contentState, false);
+  assert.equal(result.contentState.following, appleDate(now + 310_000));
+  assert.equal(result.contentState.third, appleDate(now + 900_000));
   assert.equal(result.dismissalDate, now + 120_000);
 });
 

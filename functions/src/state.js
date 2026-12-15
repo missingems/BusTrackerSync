@@ -186,7 +186,8 @@ function next(registration, service, now) {
       served: served + 1,
       contentState: contentState({
         arrival: gone,
-        following: null,
+        following: (rolled ? chosen : after)?.time ?? null,
+        third: (rolled ? after : third)?.time ?? null,
         load: (rolled ? registration.last?.load : chosen.bus.Load) || null,
         vehicle: (rolled ? registration.last?.vehicle : chosen.bus.Type) || null,
         since: Math.min(since, gone),
