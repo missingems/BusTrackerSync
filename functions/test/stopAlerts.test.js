@@ -631,3 +631,90 @@ test("routeStops is stored for a bus registration whether or not it has an alert
   assert.equal(alertFields({ routeStops: "nope" }).routeStops, null);
   assert.equal(alertFields({}).routeStops, null);
 });
+
+const ENGLISH = {
+  StopAlertTitleCode: "Stop %1$@",
+  StopAlertNow1: "Bus %1$@ is arriving now.",
+  StopAlertNow2: "Buses %1$@ and %2$@ are arriving now.",
+  StopAlertNow3: "Buses %1$@, %2$@ and %3$@ are arriving now.",
+  StopAlertNow4: "Buses %1$@, %2$@, %3$@ and %4$@ are arriving now.",
+  StopAlertNow4More: "Buses %1$@, %2$@, %3$@, %4$@ and %5$@ more are arriving now.",
+  StopAlertArrivesIn: "Bus %1$@ arrives in %2$@ min.",
+  StopAlertThen1: "Then %1$@ in %2$@ min.",
+  StopAlertThen2: "Then %1$@ in %2$@ min and %3$@ in %4$@ min.",
+  StopAlertThen3: "Then %1$@ in %2$@ min, %3$@ in %4$@ min and %5$@ in %6$@ min.",
+  StopAlertThen1More: "Then %1$@ in %2$@ min and %3$@ more.",
+  StopAlertThen2More: "Then %1$@ in %2$@ min, %3$@ in %4$@ min and %5$@ more.",
+  StopAlertThen3More: "Then %1$@ in %2$@ min, %3$@ in %4$@ min, %5$@ in %6$@ min and %7$@ more.",
+  StopAlertThenMore: "Then %1$@ more.",
+};
+
+function localized(key, args) {
+  const template = ENGLISH[key];
+  assert.ok(template, `no English template for ${key}`);
+  const count = (template.match(/%\d\$@/g) ?? []).length;
+  assert.equal(args.length, count, `${key} takes ${count} arguments`);
+  return template.replace(/%(\d)\$@/g, (_, index) => args[Number(index) - 1]);
+}
+
+function english(alert) {
+  assert.equal("body" in alert, false);
+  return [
+    alert["subtitle-loc-key"] ? localized(alert["subtitle-loc-key"], alert["subtitle-loc-args"]) : null,
+    localized(alert["loc-key"], alert["loc-args"]),
+  ].filter(Boolean).join(" ");
+}
+
+test("a stop registration that says it has the alert keys gets loc keys, one that does not keeps the English body", () => {
+  const entry = (service, ms) => ({ service, operator: "SBST", bus: makeBus(now + ms), time: now + ms });
+  const buses = [entry("190", -10_000), entry("174", 120_000)];
+  const send = (registration, list = buses) => stopArrivalPayload({ registration, id: "stop-12345678", fire: { n: 1, window: 15, buses: list }, now }).aps.alert;
+
+  assert.deepEqual(send({ stopCode: "09047", stopName: "Orchard Stn", alertKeys: true }), {
+    title: "Orchard Stn",
+    "subtitle-loc-key": "StopAlertNow1",
+    "subtitle-loc-args": ["190"],
+    "loc-key": "StopAlertThen1",
+    "loc-args": ["174", "2"],
+  });
+  assert.deepEqual(send({ stopCode: "09047", alertKeys: true }, buses.slice(0, 1)), {
+    "title-loc-key": "StopAlertTitleCode",
+    "title-loc-args": ["09047"],
+    "loc-key": "StopAlertNow1",
+    "loc-args": ["190"],
+  });
+  assert.deepEqual(send({ stopCode: "09047", stopName: "Orchard Stn" }), {
+    title: "Orchard Stn",
+    body: "Bus 190 is arriving now. Then 174 in 2 min.",
+  });
+  assert.equal(send({ stopCode: "09047" }, buses.slice(0, 1)).title, "Stop 09047");
+});
+
+test("the keyed stop alert reads exactly like the English body for every shape of alert", () => {
+  const entry = (service, ms) => ({ service, operator: "SBST", bus: makeBus(now + ms), time: now + ms });
+  const services = ["190", "174", "36", "77", "12", "7", "10e"];
+  const shapes = [];
+  for (let due = 0; due <= 6; due += 1) {
+    for (let later = 0; later <= 6; later += 1) {
+      if (due + later === 0 || due + later > services.length) continue;
+      shapes.push([
+        ...services.slice(0, due).map((service, index) => entry(service, -10_000 + index * 1_000)),
+        ...services.slice(due, due + later).map((service, index) => entry(service, 60_000 * (index + 1))),
+      ]);
+    }
+  }
+  for (const buses of shapes) {
+    const fire = { n: 1, window: 15, buses };
+    const plain = stopArrivalPayload({ registration: { stopCode: "09047", stopName: "Orchard Stn" }, id: "stop-12345678", fire, now }).aps.alert.body;
+    const keyed = stopArrivalPayload({ registration: { stopCode: "09047", stopName: "Orchard Stn", alertKeys: true }, id: "stop-12345678", fire, now }).aps.alert;
+    assert.equal(english(keyed), plain);
+  }
+  assert.ok(shapes.length > 30);
+});
+
+test("stopAlertFields keeps the alert keys cap only when the build says it has them", () => {
+  assert.equal(stopAlertFields({ caps: ["stopAlertKeys"] }).alertKeys, true);
+  assert.equal(stopAlertFields({ caps: ["third"] }).alertKeys, null);
+  assert.equal(stopAlertFields({ caps: "stopAlertKeys" }).alertKeys, null);
+  assert.equal(stopAlertFields({}).alertKeys, null);
+});

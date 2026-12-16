@@ -6,7 +6,7 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { defineSecret, defineString, defineInt } = require("firebase-functions/params");
 const { APNs, RecordingAPNs } = require("./apns");
 const { pollFor, pollRound, fetchStop } = require("./poller");
-const { proOwner, proCheck, makeProStatus } = require("./entitlement");
+const { proOwner, proCheck, makeProStatus, validCustomer } = require("./entitlement");
 const { makeRcGate } = require("./rcGate");
 const { claim } = require("./owners");
 const { makeOpsHandler } = require("./ops");
@@ -94,7 +94,7 @@ const TOKEN = /^[0-9a-f]{32,256}$/;
 const STOP = /^\d{5}$/;
 const SERVICE = /^[0-9A-Za-z]{1,5}$/;
 
-exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (request, response) => {
+exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI_LINK_SECRET, ...(REVENUECAT_SECRET ? [REVENUECAT_SECRET] : [])] }, async (request, response) => {
   if (request.method === "DELETE") {
     const id = String(request.query.id ?? "");
     if (!ID.test(id)) return response.status(400).send("bad id");
@@ -103,7 +103,7 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
   }
   if (request.method !== "PUT") return response.status(405).end();
 
-  const { id, token, service, stopCode, tracked, since, expires, environment, transaction } = request.body ?? {};
+  const { id, token, service, stopCode, tracked, since, expires, environment, transaction, customer } = request.body ?? {};
   const stop = request.body?.kind === "stop";
   const valid = ID.test(id ?? "") && TOKEN.test(token ?? "") && STOP.test(stopCode ?? "") && ["sandbox", "production"].includes(environment)
     && (stop ? Number.isFinite(expires) : SERVICE.test(service ?? "") && Number.isFinite(tracked) && Number.isFinite(since));
@@ -118,9 +118,17 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
     return response.status(400).send("bad registration");
   }
   const check = emulated ? { owner: null } : await proCheck(transaction);
-  const owner = check.owner;
+  let owner = check.owner;
+  let reason = check.reason;
+  if (!emulated && !owner && validCustomer(customer)) {
+    const granted = await aiProStatus(null, customer, { ip: request.ip, scope: id });
+    if (granted.limited) return response.status(429).send("slow down");
+    if (granted.unavailable) return response.status(503).send("try again");
+    owner = granted.owner;
+    reason = owner ? null : "no revenuecat entitlement";
+  }
   if (!emulated && !owner) {
-    console.warn(`Registration refused 403 ${stop ? "stop" : "bus"} ${environment}: ${check.reason}`);
+    console.warn(`Registration refused 403 ${stop ? "stop" : "bus"} ${environment}: ${reason}`);
     return response.status(403).send("not pro");
   }
   if (owner) await claim(owners(), activities(), owner, id);

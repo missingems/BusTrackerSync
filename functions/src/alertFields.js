@@ -40,7 +40,7 @@ function alertFields(body) {
 }
 
 function stopAlertFields(body) {
-  const { alertToken, stopName, alertWindow, routeStopsByService } = body ?? {};
+  const { alertToken, stopName, alertWindow, routeStopsByService, caps } = body ?? {};
   const token = typeof alertToken === "string" && ALERT_TOKEN.test(alertToken) ? alertToken : null;
   const name = cleanStopName(stopName);
   const window = token && Number.isInteger(alertWindow) && alertWindow >= 1 && alertWindow <= MAX_STOP_ALERT_WINDOW ? alertWindow : null;
@@ -50,6 +50,7 @@ function stopAlertFields(body) {
     stopName: name,
     alertWindow: window,
     routeStopsByService: routes,
+    alertKeys: Array.isArray(caps) && caps.includes("stopAlertKeys") ? true : null,
   };
 }
 
