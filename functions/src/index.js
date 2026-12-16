@@ -120,6 +120,12 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI
     console.warn(`Registration refused 400 ${stop ? "stop" : "bus"}: ${failed.length ? failed.join(",") : "fields"}`);
     return response.status(400).send("bad registration");
   }
+  const ref = activities().child(id);
+  const [endedAt, existing] = await Promise.all([endedActivities().child(id).get().then((snapshot) => snapshot.val()), ref.get().then((snapshot) => snapshot.val())]);
+  if (endedAt || existing?.replaced) {
+    console.warn(`Registration refused 410 ${stop ? "stop" : "bus"}: ${endedAt ? "ended" : "replaced"}`);
+    return response.status(410).send("gone");
+  }
   const check = emulated ? { owner: null } : await proCheck(transaction);
   let owner = check.owner;
   let reason = check.reason;
@@ -134,13 +140,10 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI
     console.warn(`Registration refused 403 ${stop ? "stop" : "bus"} ${environment}: ${reason}`);
     return response.status(403).send("not pro");
   }
-  const ref = activities().child(id);
-  const [endedAt, existing] = await Promise.all([endedActivities().child(id).get().then((snapshot) => snapshot.val()), ref.get().then((snapshot) => snapshot.val())]);
-  if (endedAt || existing?.replaced) {
-    console.warn(`Registration refused 410 ${stop ? "stop" : "bus"}: ${endedAt ? "ended" : "replaced"}`);
-    return response.status(410).send("gone");
+  if (owner) {
+    const previous = await claim(owners(), activities(), owner, id);
+    if (previous && previous !== id) await endedActivities().child(previous).set(Date.now());
   }
-  if (owner) await claim(owners(), activities(), owner, id);
 
   const now = Date.now();
   const createdAt = existing?.createdAt ?? now;
