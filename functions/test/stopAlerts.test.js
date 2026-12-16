@@ -178,6 +178,21 @@ test("stopArrivalAlert groups incoming buses within window, includes stopsAway, 
   assert.deepEqual(second.fire.buses.map((b) => b.service), ["13", "133", "145", "52"]);
 });
 
+test("stop alerts stay at least one poll apart and a held bus fires next round", () => {
+  const reg = { kind: "stop", stopCode: "52051", stopName: "Blk 147", alertToken: ALERT_TOKEN, alertWindow: 5 };
+  const one = [{ ServiceNo: "13", Operator: "SBST", NextBus: makeBus(now + 75_000) }];
+  const first = stopArrivalAlert(reg, one, now);
+  assert.ok(first.fire);
+  assert.equal(first.stopAlerts.at, now);
+  const two = [...one, { ServiceNo: "52", Operator: "SBST", NextBus: makeBus(now + 120_000) }];
+  const early = stopArrivalAlert({ ...reg, stopAlerts: first.stopAlerts }, two, now + 5_000);
+  assert.equal(early.fire, null);
+  assert.equal(early.stopAlerts.at, now);
+  const later = stopArrivalAlert({ ...reg, stopAlerts: early.stopAlerts }, two, now + 20_000);
+  assert.ok(later.fire);
+  assert.equal(later.fire.n, 2);
+});
+
 test("stopArrivalPayload names a single bus without stop counts", () => {
   const payload = stopArrivalPayload({
     registration: { stopCode: "52051", stopName: "Blk 147" },

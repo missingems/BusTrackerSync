@@ -4,6 +4,7 @@
     ".write": false,
     "busRoutes": { ".read": true },
     "liveActivities": { ".indexOn": ["nextPollAt"] },
+    "liveActivitiesEnded": { ".read": false, ".write": false, ".indexOn": [".value"] },
     "busStopRegions": { ".read": true },
     "serviceStops": { ".read": true },
     "serviceAlertSubscribers": { ".read": false, ".write": false },

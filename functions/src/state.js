@@ -30,6 +30,7 @@ const STOP_ALERT_GONE = 300_000;
 const STOP_ALERT_FRESH = 180_000;
 const STOP_ALERT_PER_SERVICE = 3;
 const STOP_ALERT_TRACKED = 40;
+const STOP_ALERT_GAP = 18_000;
 const SERVICE_NO = /^[0-9A-Za-z]{1,5}$/;
 const ARRIVING = 60_000;
 const MAX_LEAD = 20;
@@ -543,7 +544,9 @@ function stopArrivalAlert(registration, services, now) {
 
   let nextCount = count;
   let fire = null;
-  if (picked.length > 0 && picked.some((item) => item.isNew) && count < STOP_ALERT_LIMIT) {
+  const lastAt = Number.isFinite(kept?.at) ? kept.at : null;
+  const cooling = lastAt != null && now - lastAt < STOP_ALERT_GAP && count < STOP_ALERT_LIMIT;
+  if (picked.length > 0 && picked.some((item) => item.isNew) && count < STOP_ALERT_LIMIT && !cooling) {
     nextCount = count + 1;
     const routes = registration.routeStopsByService ?? {};
     const buses = picked.map((item) => {
@@ -561,7 +564,7 @@ function stopArrivalAlert(registration, services, now) {
     fire = { n: nextCount, window: registration.alertWindow, buses };
   }
   for (const item of picked) {
-    if (!item.isNew) continue;
+    if (!item.isNew || cooling) continue;
     tracked[item.service] = [...(tracked[item.service] ?? []), {
       eta: item.time,
       ...(item.following != null ? { next: item.following } : {}),
@@ -588,8 +591,9 @@ function stopArrivalAlert(registration, services, now) {
     const after = nextSeen[key];
     return before.length !== after.length || after.some((entry, index) => !sameSeenEntry(before[index], entry));
   });
+  const at = fire != null ? now : lastAt;
   const changed = fire != null || kept == null || kept.count !== nextCount || shape || moved;
-  const stopAlerts = nextKeys.length ? { count: nextCount, seen: nextSeen } : { count: nextCount };
+  const stopAlerts = { count: nextCount, ...(nextKeys.length ? { seen: nextSeen } : {}), ...(at != null ? { at } : {}) };
   return { stopAlerts, fire, changed };
 }
 

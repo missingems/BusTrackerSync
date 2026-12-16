@@ -45,6 +45,8 @@ const revenueCatKey = () => {
 const emulated = process.env.FUNCTIONS_EMULATOR === "true";
 const activities = () => getDatabase().ref("liveActivities");
 const owners = () => getDatabase().ref("liveActivityOwners");
+const endedActivities = () => getDatabase().ref("liveActivitiesEnded");
+const ENDED_KEEP = 6 * 60 * 60 * 1000;
 const pollStats = () => getDatabase().ref("liveActivityStats");
 const alertSubscribers = () => getDatabase().ref("serviceAlertSubscribers");
 const alertState = () => getDatabase().ref("serviceAlertState");
@@ -98,6 +100,7 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI
   if (request.method === "DELETE") {
     const id = String(request.query.id ?? "");
     if (!ID.test(id)) return response.status(400).send("bad id");
+    await endedActivities().child(id).set(Date.now());
     await activities().child(id).remove();
     return response.status(204).end();
   }
@@ -131,10 +134,14 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI
     console.warn(`Registration refused 403 ${stop ? "stop" : "bus"} ${environment}: ${reason}`);
     return response.status(403).send("not pro");
   }
+  const ref = activities().child(id);
+  const [endedAt, existing] = await Promise.all([endedActivities().child(id).get().then((snapshot) => snapshot.val()), ref.get().then((snapshot) => snapshot.val())]);
+  if (endedAt || existing?.replaced) {
+    console.warn(`Registration refused 410 ${stop ? "stop" : "bus"}: ${endedAt ? "ended" : "replaced"}`);
+    return response.status(410).send("gone");
+  }
   if (owner) await claim(owners(), activities(), owner, id);
 
-  const ref = activities().child(id);
-  const existing = (await ref.get()).val();
   const now = Date.now();
   const createdAt = existing?.createdAt ?? now;
   const stopFields = stop ? stopAlertFields(request.body) : null;
@@ -183,9 +190,17 @@ exports.pollLiveActivities = onSchedule(
     } finally {
       apns.close();
       await record(rounds, started, failure);
+      await pruneEnded(started).catch((error) => console.warn(`Ended prune failed: ${error.message}`));
     }
   },
 );
+
+async function pruneEnded(now) {
+  const old = await endedActivities().orderByValue().endAt(now - ENDED_KEEP).limitToFirst(200).get();
+  const removals = {};
+  old.forEach((child) => { removals[child.key] = null; });
+  if (Object.keys(removals).length) await endedActivities().update(removals);
+}
 
 if (emulated) {
   exports.pollNow = onRequest({ region: REGION, secrets: [LTA_ACCOUNT_KEY, APNS_KEY] }, async (request, response) => {
