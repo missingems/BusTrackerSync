@@ -718,3 +718,11 @@ test("stopAlertFields keeps the alert keys cap only when the build says it has t
   assert.equal(stopAlertFields({ caps: "stopAlertKeys" }).alertKeys, null);
   assert.equal(stopAlertFields({}).alertKeys, null);
 });
+
+test("only keyed stop alerts ask the app to rewrite the times on arrival", () => {
+  const entry = (service, ms) => ({ service, operator: "SBST", bus: makeBus(now + ms), time: now + ms });
+  const fire = { n: 1, window: 15, buses: [entry("190", 120_000)] };
+  const aps = (registration) => stopArrivalPayload({ registration, id: "stop-12345678", fire, now }).aps;
+  assert.equal(aps({ stopCode: "09047", alertKeys: true })["mutable-content"], 1);
+  assert.equal("mutable-content" in aps({ stopCode: "09047" }), false);
+});

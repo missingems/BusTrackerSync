@@ -309,6 +309,7 @@ function stopArrivalPayload({ registration, id, fire, now }) {
     aps: {
       alert: { ...title, ...text },
       sound: "default",
+      ...(keyed ? { "mutable-content": 1 } : {}),
       category: "STOP_ARRIVING",
       "thread-id": `stop-arrival-${id}`,
     },
