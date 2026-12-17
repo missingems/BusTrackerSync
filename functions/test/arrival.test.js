@@ -169,7 +169,7 @@ const fire = (extra = {}) => ({
   n: 2,
 });
 
-test("the alert payload carries loc keys, category, time-sensitive level and the arrival data", () => {
+test("the alert payload carries loc keys, category and the arrival data, without a time-sensitive level", () => {
   const payload = arrivalPayload({ registration: registration(), id: "abc-12345678", fire: fire(), operator: "SBST" });
   assert.deepEqual(payload, {
     aps: {
@@ -178,7 +178,6 @@ test("the alert payload carries loc keys, category, time-sensitive level and the
       category: "BUS_ARRIVING",
       "mutable-content": 1,
       "thread-id": "arrival-abc-12345678",
-      "interruption-level": "time-sensitive",
     },
     arrival: {
       id: "abc-12345678",
@@ -723,7 +722,7 @@ test("the leave reminder uses the Time to Leave keys with the walk and the polle
   assert.equal(plain.arrival.lead, 5);
   assert.equal(plain.aps.category, "BUS_ARRIVING");
   assert.equal(plain.aps["thread-id"], "arrival-abc-12345678");
-  assert.equal(plain.aps["interruption-level"], "time-sensitive");
+  assert.equal(plain.aps["interruption-level"], undefined);
   const more = arrivalPayload({ registration: leaving({ alertNext: true }), id: "abc-12345678", fire: leaveFire(), operator: "SBST", now });
   assert.deepEqual(more.aps.alert, { "title-loc-key": "ArrivalLeaveTitle", "title-loc-args": ["15"], "loc-key": "ArrivalLeaveBodyNext2", "loc-args": ["7", "Orchard Stn", "4", "8"] });
   const coded = arrivalPayload({ registration: leaving({ alertNext: true, stopName: null }), id: "abc-12345678", fire: leaveFire(), operator: "SBST", now });
