@@ -36,7 +36,7 @@ function patch(ref, id, token, values, guard) {
   return ref.child(id).transaction((current) => {
     if (current === null) return null;
     if (current.token !== token || (guard && !guard(current))) return;
-    return values === null ? null : { ...current, ...values };
+    return values === null ? null : { ...current, ...values, ...(current.replaced ? { nextPollAt: null } : {}) };
   });
 }
 

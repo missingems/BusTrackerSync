@@ -134,7 +134,7 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI
   let reason = check.reason;
   if (!emulated && !owner && validCustomer(customer)) {
     const verified = proVerified().child(crypto.createHash("sha256").update(customer).digest("hex").slice(0, 32));
-    const remembered = (await verified.get()).val();
+    const remembered = await verified.get().then((snapshot) => snapshot.val()).catch(() => null);
     if (remembered?.owner && remembered.until > Date.now()) {
       owner = remembered.owner;
     } else {
@@ -146,7 +146,7 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI
       if (granted.unavailable) return response.status(503).send("try again");
       owner = granted.owner;
       reason = owner ? null : "no revenuecat entitlement";
-      if (owner) await verified.set({ owner, until: Math.min(granted.expires ?? Infinity, Date.now() + PRO_REMEMBERED) });
+      if (owner) await verified.set({ owner, until: Math.min(granted.expires ?? Infinity, Date.now() + PRO_REMEMBERED) }).catch(() => {});
     }
   }
   if (!emulated && !owner) {
@@ -173,7 +173,6 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI
     ...(resetStopAlerts ? { stopAlerts: null } : {}),
     createdAt,
     updatedAt: now,
-    replaced: null,
   } : {
     token,
     service,
@@ -184,7 +183,6 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI
     ...busFields,
     createdAt,
     updatedAt: now,
-    replaced: null,
   });
   console.info(`Registration accepted ${stop ? "stop" : "bus"} ${environment}${existing ? " again" : ""}`);
   return response.status(204).end();
@@ -299,6 +297,7 @@ exports.liveActivityStart = onRequest(
     starters,
     owners,
     activities,
+    endedActivities,
     proOwner,
     proStatus: aiProStatus,
     fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
