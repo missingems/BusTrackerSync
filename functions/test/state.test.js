@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { next, isNewBus, appleDate, staleDate, FAR_POLL, mergedService } = require("../src/state");
+const { next, isNewBus, appleDate, staleDate, mergedService } = require("../src/state");
 const crypto = require("node:crypto");
 const { APNs, payloadFor, isGone } = require("../src/apns");
 const { memoryRef } = require("./support/memory-ref");
@@ -144,7 +144,7 @@ test("a blanked bus with no push for nearly the stale window ends instead of goi
   assert.equal(next(registration({ last: { blank: true }, lastPushAt: now - 140_000 }), undefined, now).action, "none");
 });
 
-test("LTA down: a bus activity keeps its last polled times before the stale date and ends after 5 minutes", async () => {
+test("LTA down: a bus activity keeps its last polled times before the stale date and is never ended for the outage", async () => {
   const last = { arrival: now + 300_000, following: now + 900_000, third: null, stopsAway: 4, load: "SEA", vehicle: "SD" };
   const ref = memoryRef({ quiet: registration({ last, lastPushAt: now - 150_000 }), fresh: registration({ last, lastPushAt: now - 60_000 }) });
   const pushes = [];
@@ -159,18 +159,48 @@ test("LTA down: a bus activity keeps its last polled times before the stale date
   assert.equal(state.stopsAway, undefined);
   assert.equal(ref.data.fresh.failingSince, now);
   assert.equal(ref.data.quiet.failingSince, now);
-  await pollRound({ ...options, now: () => now + 300_000 });
-  assert.ok(pushes.slice(1).every((push) => push.payload.aps.event === "end"));
-  assert.deepEqual(Object.keys(ref.data), []);
+  await pollRound({ ...options, now: () => now + 600_000 });
+  assert.ok(pushes.every((push) => push.payload.aps.event !== "end"));
+  assert.deepEqual(Object.keys(ref.data).sort(), ["fresh", "quiet"]);
 });
 
-test("LTA down after the bus was due ends the activity rather than guessing", async () => {
+test("LTA down after the bus was due pushes nothing and keeps the activity rather than guessing or ending", async () => {
   const ref = memoryRef({ a: registration({ tracked: now - 90_000, last: { arrival: now - 90_000, following: null, load: "SEA", vehicle: "SD" }, lastPushAt: now - 150_000 }) });
   const pushes = [];
   await pollRound({ ref, accountKey: "k", apns: { send: async (push) => { pushes.push(push); return { status: 200 }; } }, fetcher: async () => { throw new Error("LTA 503 for 83139"); }, now: () => now, log: {} });
+  assert.equal(pushes.length, 0);
+  assert.equal(ref.data.a.failingSince, now);
+});
+
+test("LTA refusing every poll of a new activity never ends it, and its first good poll pushes the times", async () => {
+  const ref = memoryRef({ a: registration({ createdAt: now }) });
+  const pushes = [];
+  const apns = { send: async (push) => { pushes.push(push); return { status: 200 }; } };
+  const refused = async () => { throw new Error("LTA 403 for 83139"); };
+  for (let at = now; at <= now + 10 * 60_000; at += 20_000) {
+    await pollRound({ ref, accountKey: "k", apns, fetcher: refused, now: () => at, log: {} });
+  }
+  assert.equal(pushes.length, 0);
+  assert.ok(ref.data.a);
+  const back = now + 10 * 60_000 + 20_000;
+  await pollRound({ ref, accountKey: "k", apns, fetcher: async () => [{ ServiceNo: "15", NextBus: bus(back + 120_000) }], now: () => back, log: {} });
   assert.equal(pushes.length, 1);
-  assert.equal(pushes[0].payload.aps.event, "end");
+  assert.equal(pushes[0].payload.aps.event, "update");
+  assert.equal(pushes[0].payload.aps["content-state"].arrival, appleDate(back + 120_000));
+  assert.equal(ref.data.a.failingSince ?? null, null);
+});
+
+test("during an LTA outage a replaced activity and one past 30 minutes still end, with the reason logged", async () => {
+  const ref = memoryRef({ swapped: registration({ replaced: true }), old: registration({ createdAt: now - 31 * 60_000 }) });
+  const lines = [];
+  const pushes = [];
+  await pollRound({ ref, accountKey: "k", apns: { send: async (push) => { pushes.push(push); return { status: 200 }; } }, fetcher: async () => { throw new Error("LTA 403 for 83139"); }, now: () => now, log: { info: (line) => lines.push(line), warn() {} } });
+  assert.equal(pushes.length, 2);
+  assert.ok(pushes.every((push) => push.payload.aps.event === "end"));
+  assert.ok(pushes.every((push) => !("why" in push.payload.aps)));
   assert.deepEqual(ref.data, {});
+  assert.ok(lines.some((line) => line.includes("end (replaced) swapped")));
+  assert.ok(lines.some((line) => line.includes("end (30 min limit) old")));
 });
 
 test("a start request with no bus is still refused, not blanked", () => {
@@ -364,11 +394,11 @@ test("the stale date only marks three minutes without a push", () => {
   assert.equal(staleDate(now), now + 180_000);
 });
 
-test("a bus more than ten minutes away is polled less often", () => {
+test("a bus is polled every round however far away it is", () => {
   const far = next(registration({ tracked: now + 900_000 }), { NextBus: bus(now + 900_000) }, now);
-  assert.equal(far.nextPollAt, now + FAR_POLL);
+  assert.equal(far.nextPollAt, null);
   const close = next(registration(), { NextBus: bus(now + 300_000) }, now);
-  assert.equal(close.nextPollAt, now);
+  assert.equal(close.nextPollAt, null);
 });
 
 test("a far registration waits for its next poll without calling LTA", async () => {
@@ -378,15 +408,12 @@ test("a far registration waits for its next poll without calling LTA", async () 
   assert.equal(stats.soonest, now + 30_000);
 });
 
-test("polling a far bus schedules its next poll, and a close bus clears it", async () => {
-  const ref = memoryRef({ a: registration({ tracked: now + 900_000 }) });
+test("polling a far bus leaves it due next round, and clears an old far-poll wait", async () => {
+  const ref = memoryRef({ a: registration({ tracked: now + 900_000, nextPollAt: now }) });
   const options = { ref, accountKey: "k", apns: { send: async () => ({ status: 200 }) }, now: () => now };
   const stats = await pollRound({ ...options, fetcher: async () => [{ ServiceNo: "15", NextBus: bus(now + 900_000) }] });
-  assert.equal(ref.data.a.nextPollAt, now + FAR_POLL);
-  assert.equal(stats.soonest, now + FAR_POLL);
-  ref.data.a.nextPollAt = now;
-  await pollRound({ ...options, fetcher: async () => [{ ServiceNo: "15", NextBus: bus(now + 300_000) }] });
-  assert.equal(ref.data.a.nextPollAt, null);
+  assert.equal(ref.data.a.nextPollAt ?? null, null);
+  assert.equal(stats.soonest, now);
 });
 
 test("the poller stops early when every bus is far away", async () => {
