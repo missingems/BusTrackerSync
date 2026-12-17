@@ -5,7 +5,7 @@ async function claim(owners, activities, owner, id, now = Date.now()) {
     return id;
   });
   if (previous && previous !== id) {
-    await activities.child(previous).transaction((registration) => (registration ? { ...registration, replaced: now, nextPollAt: null } : undefined));
+    await activities.child(previous).transaction((registration) => (registration === null ? null : { ...registration, replaced: now, nextPollAt: null }));
   }
   return previous;
 }

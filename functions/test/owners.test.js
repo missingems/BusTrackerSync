@@ -7,7 +7,8 @@ function store(data = {}) {
     child: (key) => ref(`${path}/${key}`),
     transaction: async (update) => {
       const value = update(data[path] ?? null);
-      if (value !== undefined) data[path] = value;
+      if (value === null) delete data[path];
+      else if (value !== undefined) data[path] = value;
     },
     remove: async () => {
       delete data[path];

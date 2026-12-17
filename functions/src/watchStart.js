@@ -89,7 +89,7 @@ function makeStartHandler({ starters, owners, activities, proOwner, proStatus, f
     if (body.action === "stop") {
       const id = record.owner ? (await owners().child(record.owner).get()).val() : null;
       if (id) {
-        await activities().child(id).transaction((registration) => (registration ? { ...registration, replaced: at, nextPollAt: null } : undefined));
+        await activities().child(id).transaction((registration) => (registration === null ? null : { ...registration, replaced: at, nextPollAt: null }));
       }
       return response.status(200).json({ state: id ? "stopped" : "none" });
     }
