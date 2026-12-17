@@ -173,12 +173,14 @@ test("stopArrivalAlert groups incoming buses within window, includes stopsAway, 
   const fourthEnters = services.map((s) => (s.ServiceNo === "52"
     ? { ...s, NextBus: makeBus(now + 240_000, { Latitude: "1.3000", Longitude: "103.8454" }) }
     : s));
-  const second = stopArrivalAlert({ ...reg, stopAlerts: flicker2.stopAlerts }, fourthEnters, now + 80_000);
+  const held = stopArrivalAlert({ ...reg, stopAlerts: flicker2.stopAlerts }, fourthEnters, now + 80_000);
+  assert.equal(held.fire, null);
+  const second = stopArrivalAlert({ ...reg, stopAlerts: held.stopAlerts }, fourthEnters, now + 130_000);
   assert.ok(second.fire);
-  assert.deepEqual(second.fire.buses.map((b) => b.service), ["13", "133", "145", "52"]);
+  assert.deepEqual(second.fire.buses.map((b) => b.service), ["133", "145", "52"]);
 });
 
-test("stop alerts stay at least one poll apart and a held bus fires next round", () => {
+test("stop alerts stay at least two minutes apart and a held bus fires once the gap passes", () => {
   const reg = { kind: "stop", stopCode: "52051", stopName: "Blk 147", alertToken: ALERT_TOKEN, alertWindow: 5 };
   const one = [{ ServiceNo: "13", Operator: "SBST", NextBus: makeBus(now + 75_000) }];
   const first = stopArrivalAlert(reg, one, now);
@@ -188,8 +190,11 @@ test("stop alerts stay at least one poll apart and a held bus fires next round",
   const early = stopArrivalAlert({ ...reg, stopAlerts: first.stopAlerts }, two, now + 5_000);
   assert.equal(early.fire, null);
   assert.equal(early.stopAlerts.at, now);
-  const later = stopArrivalAlert({ ...reg, stopAlerts: early.stopAlerts }, two, now + 20_000);
+  const still = stopArrivalAlert({ ...reg, stopAlerts: early.stopAlerts }, two, now + 60_000);
+  assert.equal(still.fire, null);
+  const later = stopArrivalAlert({ ...reg, stopAlerts: still.stopAlerts }, two, now + 125_000);
   assert.ok(later.fire);
+  assert.deepEqual(later.fire.buses.map((b) => b.service), ["52"]);
   assert.equal(later.fire.n, 2);
 });
 
@@ -476,9 +481,9 @@ test("stopArrivalAlert does not re-alert a service pushed out of the top five fo
   const reg = stopReg({ alertWindow: 15, routeStopsByService: null });
   const results = runStopPolls(reg, [
     [0, [svc("13", now + 700_000)]],
-    [50_000, [svc("13", now + 700_000), ...crowd]],
-    [250_000, [svc("13", now + 700_000), ...crowd]],
-    [350_000, [svc("13", now + 700_000)]],
+    [130_000, [svc("13", now + 700_000), ...crowd]],
+    [330_000, [svc("13", now + 700_000), ...crowd]],
+    [430_000, [svc("13", now + 700_000)]],
   ]);
   assert.ok(results[0].fire);
   assert.ok(results[1].fire);
@@ -491,8 +496,8 @@ test("stopArrivalAlert alerts the next bus when the front bus is dropped while s
   const reg = stopReg({ alertWindow: 15 });
   const results = runStopPolls(reg, [
     [0, [svc("13", now + 120_000, now + 480_000)]],
-    [30_000, [svc("13", now + 480_000)]],
-    [60_000, [svc("13", now + 470_000)]],
+    [130_000, [svc("13", now + 480_000)]],
+    [160_000, [svc("13", now + 470_000)]],
   ]);
   assert.ok(results[0].fire);
   assert.ok(results[1].fire);
@@ -519,8 +524,8 @@ test("stopArrivalAlert does not re-alert the front bus if it reappears after a d
   const reg = stopReg({ alertWindow: 15 });
   const results = runStopPolls(reg, [
     [0, [svc("13", now + 120_000, now + 480_000)]],
-    [30_000, [svc("13", now + 480_000)]],
-    [60_000, [svc("13", now + 70_000, now + 480_000)]],
+    [130_000, [svc("13", now + 480_000)]],
+    [160_000, [svc("13", now + 170_000, now + 480_000)]],
   ]);
   assert.ok(results[1].fire);
   assert.equal(results[2].fire, null);
@@ -528,10 +533,10 @@ test("stopArrivalAlert does not re-alert the front bus if it reappears after a d
 
 test("stopArrivalAlert alerts a bunched second bus that is more than a minute behind the first", () => {
   const results = runStopPolls(stopReg(), [
-    [0, [svc("13", now + 50_000, now + 120_000)]],
-    [10_000, [svc("13", now + 50_000, now + 120_000)]],
-    [20_000, [svc("13", now + 120_000)]],
-    [60_000, [svc("13", now + 120_000)]],
+    [0, [svc("13", now + 50_000, now + 200_000)]],
+    [10_000, [svc("13", now + 50_000, now + 200_000)]],
+    [125_000, [svc("13", now + 200_000)]],
+    [160_000, [svc("13", now + 200_000)]],
   ]);
   assert.ok(results[0].fire);
   assert.equal(results[1].fire, null);
