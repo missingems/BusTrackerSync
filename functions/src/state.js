@@ -453,7 +453,7 @@ function nextStop(registration, services, now) {
   const list = stopArrivals(services, now);
   if (list.length === 0) {
     const blankSince = registration.blankSince ?? now;
-    if (now - blankSince < BLANK_TOLERANCE && !nearlyStale(registration, now)) {
+    if (now - blankSince < BLANK_TOLERANCE) {
       return { action: "none", nextPollAt: null, blankSince };
     }
     return { action: "end", why: "no buses at stop", contentState: stopState([]), dismissalDate: now };

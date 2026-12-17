@@ -117,8 +117,9 @@ test("no bus within 20 minutes counts as empty, and a bus coming back clears the
   assert.equal(back.blankSince, null);
 });
 
-test("a blank board near the stale date ends at once rather than going stale", () => {
-  assert.equal(nextStop(stop(pushed(now - 150_000)), [], now).action, "end");
+test("a blank board right after an outage still waits out the blank tolerance before ending", () => {
+  assert.equal(nextStop(stop(pushed(now - 160_000)), [], now).action, "none");
+  assert.equal(nextStop(stop(pushed(now - 160_000, { blankSince: now - 90_000 })), [], now).action, "end");
 });
 
 test("an empty board waits out the blank tolerance, then ends and removes the stop activity", async () => {
@@ -174,7 +175,7 @@ test("LTA refusing every poll of a new stop activity never ends it before its ex
   assert.equal(pushes[0].payload.aps.event, "update");
 });
 
-test("LTA coming back clears the outage, so a later outage gets its full 5 minutes", async () => {
+test("LTA coming back clears the outage, so a later outage starts its own count", async () => {
   const ref = memoryRef({ s: stop(pushed(now - 20_000, { failingSince: now - 200_000 })) });
   const options = { ref, accountKey: "k", apns: { send: async () => ({ status: 200 }) }, log: {} };
   await pollRound({ ...options, fetcher: async () => board, now: () => now });

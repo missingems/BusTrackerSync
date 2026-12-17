@@ -17,7 +17,7 @@ async function fetchStop(stopCode, accountKey) {
     signal: AbortSignal.timeout(8000),
   });
   if (!response.ok) {
-    const said = await response.text().then((text) => text.replace(/\s+/g, " ").trim().slice(0, 200), () => "");
+    const said = await response.text().then((text) => (accountKey ? text.split(accountKey).join("<key>") : text).replace(/\s+/g, " ").trim().slice(0, 200), () => "");
     throw new Error(`LTA ${response.status} for ${stopCode}${said ? `: ${said}` : ""}`);
   }
   const body = await response.json();
