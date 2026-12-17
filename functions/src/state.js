@@ -36,6 +36,10 @@ const ARRIVING = 60_000;
 const MAX_LEAD = 20;
 const MAX_LEADS = 3;
 const isLead = (lead) => Number.isInteger(lead) && lead >= 0 && lead <= MAX_LEAD;
+const STOP_LEAD = 100;
+const MAX_STOP_LEAD = 5;
+const isStopLead = (lead) => Number.isInteger(lead) && lead > STOP_LEAD && lead <= STOP_LEAD + MAX_STOP_LEAD;
+const STOP_LEAD_FALLBACK = 90_000;
 const FOLLOW = 120_000;
 
 function staleDate(now) {
@@ -319,15 +323,26 @@ function alertLimitFor(registration) {
 }
 
 function alertLeadsFor(registration) {
-  const chosen = Array.isArray(registration.alertLeads)
-    ? [...new Set(registration.alertLeads.filter(isLead))].sort((a, b) => b - a).slice(0, MAX_LEADS)
+  const minutes = Array.isArray(registration.alertLeads)
+    ? [...new Set(registration.alertLeads.filter(isLead))]
     : [];
+  const stops = Array.isArray(registration.alertStopLeads)
+    ? [...new Set(registration.alertStopLeads.map((count) => STOP_LEAD + count).filter(isStopLead))]
+    : [];
+  const chosen = [...minutes, ...stops].sort((a, b) => leadWindow(b) - leadWindow(a) || b - a).slice(0, MAX_LEADS);
   if (chosen.length) return chosen;
   return registration.alertSoon === true ? [2, 0] : [0];
 }
 
 function leadWindow(lead) {
+  if (isStopLead(lead)) return ((lead - STOP_LEAD) * 2 + 1) * 60_000;
   return (lead + 1) * 60_000;
+}
+
+function leadDue(lead, follow, now, away) {
+  if (!isStopLead(lead)) return follow - now < leadWindow(lead);
+  if (away != null) return away <= lead - STOP_LEAD;
+  return follow - now < (lead - STOP_LEAD) * STOP_LEAD_FALLBACK;
 }
 
 function arrivalAlert(registration, service, now) {
@@ -366,7 +381,7 @@ function arrivalAlert(registration, service, now) {
   let count = before.count ?? 0;
   let fire = null;
 
-  if (follow == null && first && first.time - now < leadWindow(leads[0])) {
+  if (follow == null && first && first.time - now < Math.max(...leads.map(leadWindow))) {
     const open = kept == null ? leads.filter((lead) => first.time >= registration.since + leadWindow(lead)) : leads;
     if (open.length === 0) {
       follow = first.time;
@@ -380,14 +395,14 @@ function arrivalAlert(registration, service, now) {
   }
 
   if (followed && pending.length) {
-    const due = pending.filter((lead) => follow - now < leadWindow(lead));
+    const away = registration.routeStops
+      ? stopsAway(coordinate(followed.bus?.Latitude, followed.bus?.Longitude), registration.routeStops, { etaSeconds: Math.max(0, (follow - now) / 1000) })
+      : null;
+    const due = pending.filter((lead) => leadDue(lead, follow, now, away));
     if (due.length) {
-      const lead = Math.min(...due);
+      const lead = due.reduce((best, value) => (leadWindow(value) < leadWindow(best) ? value : best));
       pending = pending.filter((value) => !due.includes(value));
       const next = list.filter(({ time }) => time > follow + DEPARTED_AFTER).slice(0, 2).map(({ time }) => time);
-      const away = registration.routeStops
-        ? stopsAway(coordinate(followed.bus?.Latitude, followed.bus?.Longitude), registration.routeStops, { etaSeconds: Math.max(0, (follow - now) / 1000) })
-        : null;
       if (Number.isFinite(next[0])) after = next[0];
       fire = { bus: followed.bus, time: follow, n: count, stage: lead === 0 ? "arr" : "soon", lead, next, ...(away != null ? { stopsAway: away } : {}) };
     }

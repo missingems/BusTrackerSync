@@ -746,3 +746,36 @@ test("only keyed stop alerts ask the app to rewrite the times on arrival", () =>
   assert.equal(aps({ stopCode: "09047", alertKeys: true })["mutable-content"], 1);
   assert.equal("mutable-content" in aps({ stopCode: "09047" }), false);
 });
+
+test("a bus alert can fire a number of stops before instead of minutes", () => {
+  const reg = {
+    token: TOKEN,
+    alertToken: ALERT_TOKEN,
+    service: "52",
+    stopCode: "52051",
+    stopName: "Blk 147",
+    tracked: now + 300_000,
+    since: now - 300_000,
+    createdAt: now - 300_000,
+    alertStopLeads: [1],
+    alertStops: true,
+    routeStops: straightRoute,
+  };
+  const far = { ServiceNo: "52", Operator: "SBST", NextBus: makeBus(now + 170_000, { Latitude: "1.3000", Longitude: "103.8454" }) };
+  const first = arrivalAlert(reg, far, now);
+  assert.equal(first.fire, null);
+  const near = { ServiceNo: "52", Operator: "SBST", NextBus: makeBus(now + 150_000, { Latitude: "1.3000", Longitude: "103.8490" }) };
+  const second = arrivalAlert({ ...reg, alerts: first.alerts }, near, now + 40_000);
+  assert.ok(second.fire);
+  assert.equal(second.fire.stage, "soon");
+  assert.equal(second.fire.stopsAway, 1);
+  const again = arrivalAlert({ ...reg, alerts: second.alerts }, near, now + 60_000);
+  assert.equal(again.fire, null);
+});
+
+test("stop leads share the three-alert limit with minute leads", () => {
+  const fields = alertFields({ alertToken: "ab".repeat(40), alertLeads: [5, 3], alertStopLeads: [1, 9, 3] });
+  assert.deepEqual(fields.alertLeads, [5, 3]);
+  assert.deepEqual(fields.alertStopLeads, [3]);
+  assert.deepEqual(alertFields({ alertToken: "ab".repeat(40), alertStopLeads: [2] }).alertStopLeads, [2]);
+});
