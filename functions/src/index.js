@@ -141,7 +141,7 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI
     return response.status(403).send("not pro");
   }
   if (owner) {
-    const previous = await claim(owners(), activities(), stop ? `${owner}-stop` : owner, id);
+    const previous = await claim(owners(), activities(), owner, id);
     if (previous && previous !== id) await endedActivities().child(previous).set(Date.now());
   }
 
