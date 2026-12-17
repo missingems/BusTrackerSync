@@ -771,3 +771,13 @@ test("single-bus arrival and leave pushes are mutable and carry service and oper
   assert.equal(leave.arrival.operator, "TTS");
   assert.ok(Buffer.byteLength(JSON.stringify(leave)) < 1500);
 });
+
+test("a followed bus whose ETA slips by minutes is not alerted again as a new bus", () => {
+  const results = drive(registration(), [
+    [now, { NextBus: bus(now + 50_000), NextBus2: bus(now + 600_000) }],
+    [now + 40_000, { NextBus: bus(now + 250_000), NextBus2: bus(now + 600_000) }],
+    [now + 100_000, { NextBus: bus(now + 240_000), NextBus2: bus(now + 590_000) }],
+    [now + 180_000, { NextBus: bus(now + 230_000), NextBus2: bus(now + 590_000) }],
+  ]);
+  assert.deepEqual(fired(results), [1, null, null, null]);
+});

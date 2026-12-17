@@ -339,10 +339,17 @@ function arrivalAlert(registration, service, now) {
   const before = kept ?? { count: 0, follow: null };
   let follow = before.follow ?? null;
   let pending = Array.isArray(before.pending) ? before.pending.filter((lead) => leads.includes(lead)) : [];
+  let after = Number.isFinite(before.after) ? before.after : null;
+
+  if (follow != null && after != null && !list.some(({ time }) => Math.abs(time - follow) <= FOLLOW)) {
+    const slipped = list.find(({ time }) => time > follow && time < after - ROLLOVER_GAP);
+    if (slipped) follow = slipped.time;
+  }
 
   if (follow != null && now > follow + DEPARTED_AFTER) {
     follow = null;
     pending = [];
+    after = null;
   }
   let followed = null;
   if (follow != null) {
@@ -368,6 +375,7 @@ function arrivalAlert(registration, service, now) {
       follow = first.time;
       followed = first;
       pending = open;
+      after = null;
     }
   }
 
@@ -380,13 +388,14 @@ function arrivalAlert(registration, service, now) {
       const away = registration.routeStops
         ? stopsAway(coordinate(followed.bus?.Latitude, followed.bus?.Longitude), registration.routeStops, { etaSeconds: Math.max(0, (follow - now) / 1000) })
         : null;
+      if (Number.isFinite(next[0])) after = next[0];
       fire = { bus: followed.bus, time: follow, n: count, stage: lead === 0 ? "arr" : "soon", lead, next, ...(away != null ? { stopsAway: away } : {}) };
     }
   }
 
-  const alerts = pending.length ? { count, follow, pending } : { count, follow };
+  const alerts = { count, follow, ...(pending.length ? { pending } : {}), ...(after != null && follow != null ? { after } : {}) };
   const same = (a, b) => a.length === b.length && a.every((value, index) => value === b[index]);
-  const changed = kept == null || kept.count !== count || (kept.follow ?? null) !== follow || !same(Array.isArray(kept.pending) ? kept.pending : [], pending);
+  const changed = kept == null || kept.count !== count || (kept.follow ?? null) !== follow || !same(Array.isArray(kept.pending) ? kept.pending : [], pending) || (kept.after ?? null) !== (alerts.after ?? null);
   return { alerts, fire, changed };
 }
 
