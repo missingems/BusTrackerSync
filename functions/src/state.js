@@ -11,7 +11,6 @@ const OUTAGE_LIMIT = 5 * 60_000;
 const SHOWN_AFTER_DUE = 60_000;
 const MAX_LIFETIME = 30 * 60_000;
 const REPUSH_EVERY = 120_000;
-const STOP_PUSH_GAP = 60_000;
 const SHIFT_THRESHOLD = 10_000;
 const FAR = 10 * 60_000;
 const FAR_POLL = 50_000;
@@ -473,10 +472,9 @@ function nextStop(registration, services, now) {
   const ticked = shownChanged(2);
   const reached = first != null && lastPushAt != null && lastPushAt < first.time && now >= first.time;
   const urgent = !last || lastPushAt == null || reached || shownChanged(1) || first?.service !== last[0]?.service;
-  const quiet = lastPushAt != null && now - lastPushAt < STOP_PUSH_GAP;
 
   return {
-    action: urgent || due || ((changed || ticked) && !quiet) ? "update" : "none",
+    action: changed || due || ticked || reached ? "update" : "none",
     urgent,
     nextPollAt: poll,
     blankSince: null,

@@ -44,16 +44,15 @@ test("first poll pushes the next buses at the stop, soonest first, within 20 min
   });
 });
 
-test("a crowd level change pushes once a minute has passed since the last push, and a bus with no level sends none", () => {
+test("a crowd level change pushes, and a bus with no level sends none", () => {
   const crowded = board.map((service) => service.ServiceNo === "15" ? { ...service, NextBus: { ...service.NextBus, Load: "LSD" } } : service);
-  assert.equal(nextStop(stop(pushed(now - 20_000)), crowded, now).action, "none");
-  assert.equal(nextStop(stop(pushed(now - 65_000)), crowded, now).action, "update");
+  assert.equal(nextStop(stop(pushed(now - 20_000)), crowded, now).action, "update");
   const unknown = [{ ServiceNo: "15", Operator: "SBST", NextBus: { EstimatedArrival: iso(now + 130_000), Load: "" } }];
   assert.deepEqual(nextStop(stop(), unknown, now).contentState.arrivals[0], { service: "15", operatorCode: "SBST", time: appleDate(now + 130_000) });
 });
 
 test("a registration stored before crowd levels pushes once with them", () => {
-  const old = pushed(now - 65_000);
+  const old = pushed(now - 20_000);
   old.last = old.last.map(({ load, ...rest }) => rest);
   assert.equal(nextStop(stop(old), board, now).action, "update");
 });
@@ -231,15 +230,4 @@ test("a stop activity replaced by the subscriber's newer one is ended and dismis
   assert.equal(pushes[0].payload.aps["dismissal-date"], Math.floor(now / 1000));
   assert.equal(pushes[0].payload.aps["content-state"].arrivals[0].service, "15");
   assert.equal(ref.data.s, undefined);
-});
-
-
-test("stop board pushes at most once a minute unless the first bus changes", () => {
-  const shifted = board.map((service) => service.ServiceNo === "43" ? { ...service, NextBus: bus(now + 360_000) } : service);
-  assert.equal(nextStop(stop(pushed(now - 20_000)), shifted, now).action, "none");
-  assert.equal(nextStop(stop(pushed(now - 61_000)), shifted, now).action, "update");
-  const firstTicked = board.map((service) => service.ServiceNo === "15" ? { ...service, NextBus: bus(now + 70_000) } : service);
-  const result = nextStop(stop(pushed(now - 20_000)), firstTicked, now);
-  assert.equal(result.action, "update");
-  assert.equal(result.urgent, true);
 });
