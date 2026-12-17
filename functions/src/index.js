@@ -1,3 +1,4 @@
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const { initializeApp } = require("firebase-admin/app");
 const { getDatabase, ServerValue } = require("firebase-admin/database");
@@ -46,6 +47,8 @@ const emulated = process.env.FUNCTIONS_EMULATOR === "true";
 const activities = () => getDatabase().ref("liveActivities");
 const owners = () => getDatabase().ref("liveActivityOwners");
 const endedActivities = () => getDatabase().ref("liveActivitiesEnded");
+const proVerified = () => getDatabase().ref("liveActivityPro");
+const PRO_REMEMBERED = 60 * 60 * 1000;
 const ENDED_KEEP = 6 * 60 * 60 * 1000;
 const pollStats = () => getDatabase().ref("liveActivityStats");
 const alertSubscribers = () => getDatabase().ref("serviceAlertSubscribers");
@@ -130,11 +133,21 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI
   let owner = check.owner;
   let reason = check.reason;
   if (!emulated && !owner && validCustomer(customer)) {
-    const granted = await aiProStatus(null, customer, { ip: request.ip, scope: id });
-    if (granted.limited) return response.status(429).send("slow down");
-    if (granted.unavailable) return response.status(503).send("try again");
-    owner = granted.owner;
-    reason = owner ? null : "no revenuecat entitlement";
+    const verified = proVerified().child(crypto.createHash("sha256").update(customer).digest("hex").slice(0, 32));
+    const remembered = (await verified.get()).val();
+    if (remembered?.owner && remembered.until > Date.now()) {
+      owner = remembered.owner;
+    } else {
+      const granted = await aiProStatus(null, customer, { ip: request.ip, scope: id });
+      if (granted.limited) {
+        console.warn(`Registration refused 429 ${stop ? "stop" : "bus"} ${environment}: subscription check limit`);
+        return response.status(429).send("slow down");
+      }
+      if (granted.unavailable) return response.status(503).send("try again");
+      owner = granted.owner;
+      reason = owner ? null : "no revenuecat entitlement";
+      if (owner) await verified.set({ owner, until: Math.min(granted.expires ?? Infinity, Date.now() + PRO_REMEMBERED) });
+    }
   }
   if (!emulated && !owner) {
     console.warn(`Registration refused 403 ${stop ? "stop" : "bus"} ${environment}: ${reason}`);
