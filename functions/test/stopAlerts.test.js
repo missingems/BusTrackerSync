@@ -173,9 +173,29 @@ test("stopArrivalAlert groups incoming buses within window, includes stopsAway, 
   const fourthEnters = services.map((s) => (s.ServiceNo === "52"
     ? { ...s, NextBus: makeBus(now + 240_000, { Latitude: "1.3000", Longitude: "103.8454" }) }
     : s));
-  const second = stopArrivalAlert({ ...reg, stopAlerts: flicker2.stopAlerts }, fourthEnters, now + 80_000);
+  const held = stopArrivalAlert({ ...reg, stopAlerts: flicker2.stopAlerts }, fourthEnters, now + 80_000);
+  assert.equal(held.fire, null);
+  const second = stopArrivalAlert({ ...reg, stopAlerts: held.stopAlerts }, fourthEnters, now + 130_000);
   assert.ok(second.fire);
-  assert.deepEqual(second.fire.buses.map((b) => b.service), ["13", "133", "145", "52"]);
+  assert.deepEqual(second.fire.buses.map((b) => b.service), ["133", "145", "52"]);
+});
+
+test("stop alerts stay at least two minutes apart and a held bus fires once the gap passes", () => {
+  const reg = { kind: "stop", stopCode: "52051", stopName: "Blk 147", alertToken: ALERT_TOKEN, alertWindow: 5 };
+  const one = [{ ServiceNo: "13", Operator: "SBST", NextBus: makeBus(now + 75_000) }];
+  const first = stopArrivalAlert(reg, one, now);
+  assert.ok(first.fire);
+  assert.equal(first.stopAlerts.at, now);
+  const two = [...one, { ServiceNo: "52", Operator: "SBST", NextBus: makeBus(now + 120_000) }];
+  const early = stopArrivalAlert({ ...reg, stopAlerts: first.stopAlerts }, two, now + 5_000);
+  assert.equal(early.fire, null);
+  assert.equal(early.stopAlerts.at, now);
+  const still = stopArrivalAlert({ ...reg, stopAlerts: early.stopAlerts }, two, now + 60_000);
+  assert.equal(still.fire, null);
+  const later = stopArrivalAlert({ ...reg, stopAlerts: still.stopAlerts }, two, now + 125_000);
+  assert.ok(later.fire);
+  assert.deepEqual(later.fire.buses.map((b) => b.service), ["52"]);
+  assert.equal(later.fire.n, 2);
 });
 
 test("stopArrivalPayload names a single bus without stop counts", () => {
@@ -461,9 +481,9 @@ test("stopArrivalAlert does not re-alert a service pushed out of the top five fo
   const reg = stopReg({ alertWindow: 15, routeStopsByService: null });
   const results = runStopPolls(reg, [
     [0, [svc("13", now + 700_000)]],
-    [50_000, [svc("13", now + 700_000), ...crowd]],
-    [250_000, [svc("13", now + 700_000), ...crowd]],
-    [350_000, [svc("13", now + 700_000)]],
+    [130_000, [svc("13", now + 700_000), ...crowd]],
+    [330_000, [svc("13", now + 700_000), ...crowd]],
+    [430_000, [svc("13", now + 700_000)]],
   ]);
   assert.ok(results[0].fire);
   assert.ok(results[1].fire);
@@ -476,8 +496,8 @@ test("stopArrivalAlert alerts the next bus when the front bus is dropped while s
   const reg = stopReg({ alertWindow: 15 });
   const results = runStopPolls(reg, [
     [0, [svc("13", now + 120_000, now + 480_000)]],
-    [30_000, [svc("13", now + 480_000)]],
-    [60_000, [svc("13", now + 470_000)]],
+    [130_000, [svc("13", now + 480_000)]],
+    [160_000, [svc("13", now + 470_000)]],
   ]);
   assert.ok(results[0].fire);
   assert.ok(results[1].fire);
@@ -504,8 +524,8 @@ test("stopArrivalAlert does not re-alert the front bus if it reappears after a d
   const reg = stopReg({ alertWindow: 15 });
   const results = runStopPolls(reg, [
     [0, [svc("13", now + 120_000, now + 480_000)]],
-    [30_000, [svc("13", now + 480_000)]],
-    [60_000, [svc("13", now + 70_000, now + 480_000)]],
+    [130_000, [svc("13", now + 480_000)]],
+    [160_000, [svc("13", now + 170_000, now + 480_000)]],
   ]);
   assert.ok(results[1].fire);
   assert.equal(results[2].fire, null);
@@ -513,10 +533,10 @@ test("stopArrivalAlert does not re-alert the front bus if it reappears after a d
 
 test("stopArrivalAlert alerts a bunched second bus that is more than a minute behind the first", () => {
   const results = runStopPolls(stopReg(), [
-    [0, [svc("13", now + 50_000, now + 120_000)]],
-    [10_000, [svc("13", now + 50_000, now + 120_000)]],
-    [20_000, [svc("13", now + 120_000)]],
-    [60_000, [svc("13", now + 120_000)]],
+    [0, [svc("13", now + 50_000, now + 200_000)]],
+    [10_000, [svc("13", now + 50_000, now + 200_000)]],
+    [125_000, [svc("13", now + 200_000)]],
+    [160_000, [svc("13", now + 200_000)]],
   ]);
   assert.ok(results[0].fire);
   assert.equal(results[1].fire, null);
@@ -630,4 +650,132 @@ test("routeStops is stored for a bus registration whether or not it has an alert
   assert.equal(alertFields({ routeStops: [[1.3, 103.85]] }).routeStops, null);
   assert.equal(alertFields({ routeStops: "nope" }).routeStops, null);
   assert.equal(alertFields({}).routeStops, null);
+});
+
+const ENGLISH = {
+  StopAlertTitleCode: "Stop %1$@",
+  StopAlertNow1: "Bus %1$@ is arriving now.",
+  StopAlertNow2: "Buses %1$@ and %2$@ are arriving now.",
+  StopAlertNow3: "Buses %1$@, %2$@ and %3$@ are arriving now.",
+  StopAlertNow4: "Buses %1$@, %2$@, %3$@ and %4$@ are arriving now.",
+  StopAlertNow4More: "Buses %1$@, %2$@, %3$@, %4$@ and %5$@ more are arriving now.",
+  StopAlertArrivesIn: "Bus %1$@ arrives in %2$@ min.",
+  StopAlertThen1: "Then %1$@ in %2$@ min.",
+  StopAlertThen2: "Then %1$@ in %2$@ min and %3$@ in %4$@ min.",
+  StopAlertThen3: "Then %1$@ in %2$@ min, %3$@ in %4$@ min and %5$@ in %6$@ min.",
+  StopAlertThen1More: "Then %1$@ in %2$@ min and %3$@ more.",
+  StopAlertThen2More: "Then %1$@ in %2$@ min, %3$@ in %4$@ min and %5$@ more.",
+  StopAlertThen3More: "Then %1$@ in %2$@ min, %3$@ in %4$@ min, %5$@ in %6$@ min and %7$@ more.",
+  StopAlertThenMore: "Then %1$@ more.",
+};
+
+function localized(key, args) {
+  const template = ENGLISH[key];
+  assert.ok(template, `no English template for ${key}`);
+  const count = (template.match(/%\d\$@/g) ?? []).length;
+  assert.equal(args.length, count, `${key} takes ${count} arguments`);
+  return template.replace(/%(\d)\$@/g, (_, index) => args[Number(index) - 1]);
+}
+
+function english(alert) {
+  assert.equal("body" in alert, false);
+  return [
+    alert["subtitle-loc-key"] ? localized(alert["subtitle-loc-key"], alert["subtitle-loc-args"]) : null,
+    localized(alert["loc-key"], alert["loc-args"]),
+  ].filter(Boolean).join(" ");
+}
+
+test("a stop registration that says it has the alert keys gets loc keys, one that does not keeps the English body", () => {
+  const entry = (service, ms) => ({ service, operator: "SBST", bus: makeBus(now + ms), time: now + ms });
+  const buses = [entry("190", -10_000), entry("174", 120_000)];
+  const send = (registration, list = buses) => stopArrivalPayload({ registration, id: "stop-12345678", fire: { n: 1, window: 15, buses: list }, now }).aps.alert;
+
+  assert.deepEqual(send({ stopCode: "09047", stopName: "Orchard Stn", alertKeys: true }), {
+    title: "Orchard Stn",
+    "subtitle-loc-key": "StopAlertNow1",
+    "subtitle-loc-args": ["190"],
+    "loc-key": "StopAlertThen1",
+    "loc-args": ["174", "2"],
+  });
+  assert.deepEqual(send({ stopCode: "09047", alertKeys: true }, buses.slice(0, 1)), {
+    "title-loc-key": "StopAlertTitleCode",
+    "title-loc-args": ["09047"],
+    "loc-key": "StopAlertNow1",
+    "loc-args": ["190"],
+  });
+  assert.deepEqual(send({ stopCode: "09047", stopName: "Orchard Stn" }), {
+    title: "Orchard Stn",
+    body: "Bus 190 is arriving now. Then 174 in 2 min.",
+  });
+  assert.equal(send({ stopCode: "09047" }, buses.slice(0, 1)).title, "Stop 09047");
+});
+
+test("the keyed stop alert reads exactly like the English body for every shape of alert", () => {
+  const entry = (service, ms) => ({ service, operator: "SBST", bus: makeBus(now + ms), time: now + ms });
+  const services = ["190", "174", "36", "77", "12", "7", "10e"];
+  const shapes = [];
+  for (let due = 0; due <= 6; due += 1) {
+    for (let later = 0; later <= 6; later += 1) {
+      if (due + later === 0 || due + later > services.length) continue;
+      shapes.push([
+        ...services.slice(0, due).map((service, index) => entry(service, -10_000 + index * 1_000)),
+        ...services.slice(due, due + later).map((service, index) => entry(service, 60_000 * (index + 1))),
+      ]);
+    }
+  }
+  for (const buses of shapes) {
+    const fire = { n: 1, window: 15, buses };
+    const plain = stopArrivalPayload({ registration: { stopCode: "09047", stopName: "Orchard Stn" }, id: "stop-12345678", fire, now }).aps.alert.body;
+    const keyed = stopArrivalPayload({ registration: { stopCode: "09047", stopName: "Orchard Stn", alertKeys: true }, id: "stop-12345678", fire, now }).aps.alert;
+    assert.equal(english(keyed), plain);
+  }
+  assert.ok(shapes.length > 30);
+});
+
+test("stopAlertFields keeps the alert keys cap only when the build says it has them", () => {
+  assert.equal(stopAlertFields({ caps: ["stopAlertKeys"] }).alertKeys, true);
+  assert.equal(stopAlertFields({ caps: ["third"] }).alertKeys, null);
+  assert.equal(stopAlertFields({ caps: "stopAlertKeys" }).alertKeys, null);
+  assert.equal(stopAlertFields({}).alertKeys, null);
+});
+
+test("only keyed stop alerts ask the app to rewrite the times on arrival", () => {
+  const entry = (service, ms) => ({ service, operator: "SBST", bus: makeBus(now + ms), time: now + ms });
+  const fire = { n: 1, window: 15, buses: [entry("190", 120_000)] };
+  const aps = (registration) => stopArrivalPayload({ registration, id: "stop-12345678", fire, now }).aps;
+  assert.equal(aps({ stopCode: "09047", alertKeys: true })["mutable-content"], 1);
+  assert.equal("mutable-content" in aps({ stopCode: "09047" }), false);
+});
+
+test("a bus alert can fire a number of stops before instead of minutes", () => {
+  const reg = {
+    token: TOKEN,
+    alertToken: ALERT_TOKEN,
+    service: "52",
+    stopCode: "52051",
+    stopName: "Blk 147",
+    tracked: now + 300_000,
+    since: now - 300_000,
+    createdAt: now - 300_000,
+    alertStopLeads: [1],
+    alertStops: true,
+    routeStops: straightRoute,
+  };
+  const far = { ServiceNo: "52", Operator: "SBST", NextBus: makeBus(now + 170_000, { Latitude: "1.3000", Longitude: "103.8454" }) };
+  const first = arrivalAlert(reg, far, now);
+  assert.equal(first.fire, null);
+  const near = { ServiceNo: "52", Operator: "SBST", NextBus: makeBus(now + 150_000, { Latitude: "1.3000", Longitude: "103.8490" }) };
+  const second = arrivalAlert({ ...reg, alerts: first.alerts }, near, now + 40_000);
+  assert.ok(second.fire);
+  assert.equal(second.fire.stage, "soon");
+  assert.equal(second.fire.stopsAway, 1);
+  const again = arrivalAlert({ ...reg, alerts: second.alerts }, near, now + 60_000);
+  assert.equal(again.fire, null);
+});
+
+test("stop leads share the three-alert limit with minute leads", () => {
+  const fields = alertFields({ alertToken: "ab".repeat(40), alertLeads: [5, 3], alertStopLeads: [1, 9, 3] });
+  assert.deepEqual(fields.alertLeads, [5, 3]);
+  assert.deepEqual(fields.alertStopLeads, [3]);
+  assert.deepEqual(alertFields({ alertToken: "ab".repeat(40), alertStopLeads: [2] }).alertStopLeads, [2]);
 });

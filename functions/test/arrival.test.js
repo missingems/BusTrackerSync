@@ -169,7 +169,7 @@ const fire = (extra = {}) => ({
   n: 2,
 });
 
-test("the alert payload carries loc keys, category, time-sensitive level and the arrival data", () => {
+test("the alert payload carries loc keys, category and the arrival data, without a time-sensitive level", () => {
   const payload = arrivalPayload({ registration: registration(), id: "abc-12345678", fire: fire(), operator: "SBST" });
   assert.deepEqual(payload, {
     aps: {
@@ -178,7 +178,6 @@ test("the alert payload carries loc keys, category, time-sensitive level and the
       category: "BUS_ARRIVING",
       "mutable-content": 1,
       "thread-id": "arrival-abc-12345678",
-      "interruption-level": "time-sensitive",
     },
     arrival: {
       id: "abc-12345678",
@@ -218,11 +217,11 @@ test("collapse id stays within 64 bytes for the longest activity id, and expiry 
 });
 
 test("alert fields are validated, and a bad one is dropped instead of rejecting", () => {
-  assert.deepEqual(alertFields({}), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null, alertLeave: null, alertWalk: null, alertStops: null, routeStops: null, visit: null, liveStops: null });
-  assert.deepEqual(alertFields(undefined), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null, alertLeave: null, alertWalk: null, alertStops: null, routeStops: null, visit: null, liveStops: null });
-  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, stopName: "  Orchard Stn ", alertLimit: 2 }), { alertToken: ALERT_TOKEN, stopName: "Orchard Stn", alertLimit: 2, alertSoon: null, alertLeads: null, alertNext: null, alertLeave: null, alertWalk: null, alertStops: null, routeStops: null, visit: null, liveStops: null });
-  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN }), { alertToken: ALERT_TOKEN, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null, alertLeave: null, alertWalk: null, alertStops: null, routeStops: null, visit: null, liveStops: null });
-  assert.deepEqual(alertFields({ alertToken: null, alertLimit: 2 }), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertNext: null, alertLeave: null, alertWalk: null, alertStops: null, routeStops: null, visit: null, liveStops: null });
+  assert.deepEqual(alertFields({}), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertStopLeads: null, alertNext: null, alertLeave: null, alertWalk: null, alertStops: null, routeStops: null, visit: null, liveStops: null });
+  assert.deepEqual(alertFields(undefined), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertStopLeads: null, alertNext: null, alertLeave: null, alertWalk: null, alertStops: null, routeStops: null, visit: null, liveStops: null });
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN, stopName: "  Orchard Stn ", alertLimit: 2 }), { alertToken: ALERT_TOKEN, stopName: "Orchard Stn", alertLimit: 2, alertSoon: null, alertLeads: null, alertStopLeads: null, alertNext: null, alertLeave: null, alertWalk: null, alertStops: null, routeStops: null, visit: null, liveStops: null });
+  assert.deepEqual(alertFields({ alertToken: ALERT_TOKEN }), { alertToken: ALERT_TOKEN, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertStopLeads: null, alertNext: null, alertLeave: null, alertWalk: null, alertStops: null, routeStops: null, visit: null, liveStops: null });
+  assert.deepEqual(alertFields({ alertToken: null, alertLimit: 2 }), { alertToken: null, stopName: null, alertLimit: null, alertSoon: null, alertLeads: null, alertStopLeads: null, alertNext: null, alertLeave: null, alertWalk: null, alertStops: null, routeStops: null, visit: null, liveStops: null });
   for (const bad of ["xyz", "AB".repeat(40), "ab".repeat(101), "ab".repeat(31), 12, {}]) assert.equal(alertFields({ alertToken: bad, alertLimit: 2 }).alertToken, null);
   assert.equal(alertFields({ alertToken: "ab".repeat(32) }).alertToken, "ab".repeat(32));
   assert.equal(alertFields({ alertToken: "ab".repeat(100) }).alertToken, "ab".repeat(100));
@@ -723,7 +722,7 @@ test("the leave reminder uses the Time to Leave keys with the walk and the polle
   assert.equal(plain.arrival.lead, 5);
   assert.equal(plain.aps.category, "BUS_ARRIVING");
   assert.equal(plain.aps["thread-id"], "arrival-abc-12345678");
-  assert.equal(plain.aps["interruption-level"], "time-sensitive");
+  assert.equal(plain.aps["interruption-level"], undefined);
   const more = arrivalPayload({ registration: leaving({ alertNext: true }), id: "abc-12345678", fire: leaveFire(), operator: "SBST", now });
   assert.deepEqual(more.aps.alert, { "title-loc-key": "ArrivalLeaveTitle", "title-loc-args": ["15"], "loc-key": "ArrivalLeaveBodyNext2", "loc-args": ["7", "Orchard Stn", "4", "8"] });
   const coded = arrivalPayload({ registration: leaving({ alertNext: true, stopName: null }), id: "abc-12345678", fire: leaveFire(), operator: "SBST", now });
@@ -770,4 +769,14 @@ test("single-bus arrival and leave pushes are mutable and carry service and oper
   assert.equal(leave.arrival.leave, true);
   assert.equal(leave.arrival.operator, "TTS");
   assert.ok(Buffer.byteLength(JSON.stringify(leave)) < 1500);
+});
+
+test("a followed bus whose ETA slips by minutes is not alerted again as a new bus", () => {
+  const results = drive(registration(), [
+    [now, { NextBus: bus(now + 50_000), NextBus2: bus(now + 600_000) }],
+    [now + 40_000, { NextBus: bus(now + 250_000), NextBus2: bus(now + 600_000) }],
+    [now + 100_000, { NextBus: bus(now + 240_000), NextBus2: bus(now + 590_000) }],
+    [now + 180_000, { NextBus: bus(now + 230_000), NextBus2: bus(now + 590_000) }],
+  ]);
+  assert.deepEqual(fired(results), [1, null, null, null]);
 });

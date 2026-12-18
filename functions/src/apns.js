@@ -185,7 +185,6 @@ function arrivalPayload({ registration, id, fire, operator, now }) {
       category: "BUS_ARRIVING",
       "mutable-content": 1,
       "thread-id": `arrival-${id}`,
-      "interruption-level": "time-sensitive",
     },
     arrival,
   };
@@ -203,7 +202,11 @@ const STOP_BODY_NAMED = 4;
 const ARRIVING_WITHIN = 60_000;
 
 function stopMinutes(time, at) {
-  return `${Math.max(1, Math.floor((time - at) / 60_000))} min`;
+  return String(Math.max(1, Math.floor((time - at) / 60_000)));
+}
+
+function stopMinutesText(time, at) {
+  return `${stopMinutes(time, at)} min`;
 }
 
 function joinNames(names) {
@@ -229,12 +232,49 @@ function stopBody(items, at) {
     lead = `Bus ${due[0].service} is arriving now.`;
   } else {
     slots -= 1;
-    lead = `Bus ${later[0].service} arrives in ${stopMinutes(later[0].time, at)}.`;
+    lead = `Bus ${later[0].service} arrives in ${stopMinutesText(later[0].time, at)}.`;
     later.shift();
   }
   if (later.length === 0) return lead;
-  const named = later.slice(0, slots).map((item) => `${item.service} in ${stopMinutes(item.time, at)}`);
+  const named = later.slice(0, slots).map((item) => `${item.service} in ${stopMinutesText(item.time, at)}`);
   return `${lead} Then ${withMore(named, later.length - named.length)}.`;
+}
+
+function stopBodyParts(items, at) {
+  const sorted = [...items].sort((a, b) => a.time - b.time);
+  const due = sorted.filter((item) => item.time - at < ARRIVING_WITHIN);
+  const later = sorted.filter((item) => item.time - at >= ARRIVING_WITHIN);
+  let lead;
+  let slots = STOP_BODY_NAMED;
+  if (due.length >= 2) {
+    const names = due.slice(0, STOP_BODY_NAMED).map((item) => item.service);
+    slots -= names.length;
+    const more = due.length - names.length;
+    lead = more > 0
+      ? { key: "StopAlertNow4More", args: [...names, String(more)] }
+      : { key: `StopAlertNow${names.length}`, args: names };
+  } else if (due.length === 1) {
+    slots -= 1;
+    lead = { key: "StopAlertNow1", args: [due[0].service] };
+  } else {
+    slots -= 1;
+    lead = { key: "StopAlertArrivesIn", args: [later[0].service, stopMinutes(later[0].time, at)] };
+    later.shift();
+  }
+  if (later.length === 0) return { lead, tail: null };
+  const named = later.slice(0, slots);
+  const more = later.length - named.length;
+  const args = named.flatMap((item) => [item.service, stopMinutes(item.time, at)]);
+  if (more > 0) args.push(String(more));
+  const key = named.length === 0 ? "StopAlertThenMore" : `StopAlertThen${named.length}${more > 0 ? "More" : ""}`;
+  return { lead, tail: { key, args } };
+}
+
+function stopAlertText(items, at) {
+  const { lead, tail } = stopBodyParts(items, at);
+  return tail
+    ? { "subtitle-loc-key": lead.key, "subtitle-loc-args": lead.args, "loc-key": tail.key, "loc-args": tail.args }
+    : { "loc-key": lead.key, "loc-args": lead.args };
 }
 
 function stopArrivalPayload({ registration, id, fire, now }) {
@@ -258,13 +298,17 @@ function stopArrivalPayload({ registration, id, fire, now }) {
     };
   });
 
-  const title = stopName ?? `Stop ${stopCode}`;
-  const body = stopBody(fire.buses, at);
+  const keyed = registration.alertKeys === true;
+  const title = keyed
+    ? (stopName ? { title: stopName } : { "title-loc-key": "StopAlertTitleCode", "title-loc-args": [stopCode] })
+    : { title: stopName ?? `Stop ${stopCode}` };
+  const text = keyed ? stopAlertText(fire.buses, at) : { body: stopBody(fire.buses, at) };
 
   return {
     aps: {
-      alert: { title, body },
+      alert: { ...title, ...text },
       sound: "default",
+      ...(keyed ? { "mutable-content": 1 } : {}),
       category: "STOP_ARRIVING",
       "thread-id": `stop-arrival-${id}`,
     },

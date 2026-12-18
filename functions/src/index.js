@@ -1,3 +1,4 @@
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const { initializeApp } = require("firebase-admin/app");
 const { getDatabase, ServerValue } = require("firebase-admin/database");
@@ -6,7 +7,7 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { defineSecret, defineString, defineInt } = require("firebase-functions/params");
 const { APNs, RecordingAPNs } = require("./apns");
 const { pollFor, pollRound, fetchStop } = require("./poller");
-const { proOwner, proCheck, makeProStatus } = require("./entitlement");
+const { proOwner, proCheck, makeProStatus, validCustomer } = require("./entitlement");
 const { makeRcGate } = require("./rcGate");
 const { claim } = require("./owners");
 const { makeOpsHandler } = require("./ops");
@@ -45,6 +46,10 @@ const revenueCatKey = () => {
 const emulated = process.env.FUNCTIONS_EMULATOR === "true";
 const activities = () => getDatabase().ref("liveActivities");
 const owners = () => getDatabase().ref("liveActivityOwners");
+const endedActivities = () => getDatabase().ref("liveActivitiesEnded");
+const proVerified = () => getDatabase().ref("liveActivityPro");
+const PRO_REMEMBERED = 60 * 60 * 1000;
+const ENDED_KEEP = 6 * 60 * 60 * 1000;
 const pollStats = () => getDatabase().ref("liveActivityStats");
 const alertSubscribers = () => getDatabase().ref("serviceAlertSubscribers");
 const alertState = () => getDatabase().ref("serviceAlertState");
@@ -94,16 +99,17 @@ const TOKEN = /^[0-9a-f]{32,256}$/;
 const STOP = /^\d{5}$/;
 const SERVICE = /^[0-9A-Za-z]{1,5}$/;
 
-exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (request, response) => {
+exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI_LINK_SECRET, ...(REVENUECAT_SECRET ? [REVENUECAT_SECRET] : [])] }, async (request, response) => {
   if (request.method === "DELETE") {
     const id = String(request.query.id ?? "");
     if (!ID.test(id)) return response.status(400).send("bad id");
+    await endedActivities().child(id).set(Date.now());
     await activities().child(id).remove();
     return response.status(204).end();
   }
   if (request.method !== "PUT") return response.status(405).end();
 
-  const { id, token, service, stopCode, tracked, since, expires, environment, transaction } = request.body ?? {};
+  const { id, token, service, stopCode, tracked, since, expires, environment, transaction, customer } = request.body ?? {};
   const stop = request.body?.kind === "stop";
   const valid = ID.test(id ?? "") && TOKEN.test(token ?? "") && STOP.test(stopCode ?? "") && ["sandbox", "production"].includes(environment)
     && (stop ? Number.isFinite(expires) : SERVICE.test(service ?? "") && Number.isFinite(tracked) && Number.isFinite(since));
@@ -117,16 +123,41 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
     console.warn(`Registration refused 400 ${stop ? "stop" : "bus"}: ${failed.length ? failed.join(",") : "fields"}`);
     return response.status(400).send("bad registration");
   }
+  const ref = activities().child(id);
+  const [endedAt, existing] = await Promise.all([endedActivities().child(id).get().then((snapshot) => snapshot.val()), ref.get().then((snapshot) => snapshot.val())]);
+  if (endedAt || existing?.replaced) {
+    console.warn(`Registration refused 410 ${stop ? "stop" : "bus"}: ${endedAt ? "ended" : "replaced"}`);
+    return response.status(410).send("gone");
+  }
   const check = emulated ? { owner: null } : await proCheck(transaction);
-  const owner = check.owner;
+  let owner = check.owner;
+  let reason = check.reason;
+  if (!emulated && !owner && validCustomer(customer)) {
+    const verified = proVerified().child(crypto.createHash("sha256").update(customer).digest("hex").slice(0, 32));
+    const remembered = await verified.get().then((snapshot) => snapshot.val()).catch(() => null);
+    if (remembered?.owner && remembered.until > Date.now()) {
+      owner = remembered.owner;
+    } else {
+      const granted = await aiProStatus(null, customer, { ip: request.ip, scope: id });
+      if (granted.limited) {
+        console.warn(`Registration refused 429 ${stop ? "stop" : "bus"} ${environment}: subscription check limit`);
+        return response.status(429).send("slow down");
+      }
+      if (granted.unavailable) return response.status(503).send("try again");
+      owner = granted.owner;
+      reason = owner ? null : "no revenuecat entitlement";
+      if (owner) await verified.set({ owner, until: Math.min(granted.expires ?? Infinity, Date.now() + PRO_REMEMBERED) }).catch(() => {});
+    }
+  }
   if (!emulated && !owner) {
-    console.warn(`Registration refused 403 ${stop ? "stop" : "bus"} ${environment}: ${check.reason}`);
+    console.warn(`Registration refused 403 ${stop ? "stop" : "bus"} ${environment}: ${reason}`);
     return response.status(403).send("not pro");
   }
-  if (owner) await claim(owners(), activities(), owner, id);
+  if (owner) {
+    const previous = await claim(owners(), activities(), owner, id);
+    if (previous && previous !== id) await endedActivities().child(previous).set(Date.now());
+  }
 
-  const ref = activities().child(id);
-  const existing = (await ref.get()).val();
   const now = Date.now();
   const createdAt = existing?.createdAt ?? now;
   const stopFields = stop ? stopAlertFields(request.body) : null;
@@ -142,7 +173,6 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
     ...(resetStopAlerts ? { stopAlerts: null } : {}),
     createdAt,
     updatedAt: now,
-    replaced: null,
   } : {
     token,
     service,
@@ -153,7 +183,6 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5 }, async (req
     ...busFields,
     createdAt,
     updatedAt: now,
-    replaced: null,
   });
   console.info(`Registration accepted ${stop ? "stop" : "bus"} ${environment}${existing ? " again" : ""}`);
   return response.status(204).end();
@@ -175,9 +204,17 @@ exports.pollLiveActivities = onSchedule(
     } finally {
       apns.close();
       await record(rounds, started, failure);
+      await pruneEnded(started).catch((error) => console.warn(`Ended prune failed: ${error.message}`));
     }
   },
 );
+
+async function pruneEnded(now) {
+  const old = await endedActivities().orderByValue().endAt(now - ENDED_KEEP).limitToFirst(200).get();
+  const removals = {};
+  old.forEach((child) => { removals[child.key] = null; });
+  if (Object.keys(removals).length) await endedActivities().update(removals);
+}
 
 if (emulated) {
   exports.pollNow = onRequest({ region: REGION, secrets: [LTA_ACCOUNT_KEY, APNS_KEY] }, async (request, response) => {
@@ -260,6 +297,7 @@ exports.liveActivityStart = onRequest(
     starters,
     owners,
     activities,
+    endedActivities,
     proOwner,
     proStatus: aiProStatus,
     fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),

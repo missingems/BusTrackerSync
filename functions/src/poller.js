@@ -16,7 +16,10 @@ async function fetchStop(stopCode, accountKey) {
     headers: { AccountKey: accountKey, accept: "application/json" },
     signal: AbortSignal.timeout(8000),
   });
-  if (!response.ok) throw new Error(`LTA ${response.status} for ${stopCode}`);
+  if (!response.ok) {
+    const said = await response.text().then((text) => (accountKey ? text.split(accountKey).join("<key>") : text).replace(/\s+/g, " ").trim().slice(0, 200), () => "");
+    throw new Error(`LTA ${response.status} for ${stopCode}${said ? `: ${said}` : ""}`);
+  }
   const body = await response.json();
   if (!Array.isArray(body?.Services)) throw new Error(`LTA answer without Services for ${stopCode}`);
   return body.Services;
@@ -36,7 +39,7 @@ function patch(ref, id, token, values, guard) {
   return ref.child(id).transaction((current) => {
     if (current === null) return null;
     if (current.token !== token || (guard && !guard(current))) return;
-    return values === null ? null : { ...current, ...values };
+    return values === null ? null : { ...current, ...values, ...(current.replaced ? { nextPollAt: null } : {}) };
   });
 }
 
@@ -235,7 +238,7 @@ async function pollRound({ ref, accountKey, apns, fetcher = fetchStop, alertTime
           timeout: alertTimeout,
         });
 
-        log.info?.(`APNs ${response.status} ${response.reason ?? ""} ${result.action} ${id} ${registration.service ?? "stop"}@${registration.stopCode} ${registration.environment}`);
+        log.info?.(`APNs ${response.status} ${response.reason ?? ""} ${result.action}${result.why ? ` (${result.why})` : ""} ${id} ${registration.service ?? "stop"}@${registration.stopCode} ${registration.environment}`);
         if (isGone(response)) {
           gone = true;
           stats.removed += 1;

@@ -35,7 +35,7 @@ function startPayload({ service, stopCode, stopName, road, operatorCode, destina
   };
 }
 
-function makeStartHandler({ starters, owners, activities, proOwner, proStatus, fetchStop, makeAPNs, emulated = false, now = () => Date.now() }) {
+function makeStartHandler({ starters, owners, activities, endedActivities, proOwner, proStatus, fetchStop, makeAPNs, emulated = false, now = () => Date.now() }) {
   return async (request, response) => {
     if (request.method === "DELETE") {
       const starter = String(request.query?.starter ?? "");
@@ -89,7 +89,8 @@ function makeStartHandler({ starters, owners, activities, proOwner, proStatus, f
     if (body.action === "stop") {
       const id = record.owner ? (await owners().child(record.owner).get()).val() : null;
       if (id) {
-        await activities().child(id).transaction((registration) => (registration ? { ...registration, replaced: at, nextPollAt: null } : undefined));
+        await activities().child(id).transaction((registration) => (registration === null ? null : { ...registration, replaced: at, nextPollAt: null }));
+        if (endedActivities) await endedActivities().child(id).set(at);
       }
       return response.status(200).json({ state: id ? "stopped" : "none" });
     }

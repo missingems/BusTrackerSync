@@ -117,8 +117,9 @@ test("no bus within 20 minutes counts as empty, and a bus coming back clears the
   assert.equal(back.blankSince, null);
 });
 
-test("a blank board near the stale date ends at once rather than going stale", () => {
-  assert.equal(nextStop(stop(pushed(now - 150_000)), [], now).action, "end");
+test("a blank board right after an outage still waits out the blank tolerance before ending", () => {
+  assert.equal(nextStop(stop(pushed(now - 160_000)), [], now).action, "none");
+  assert.equal(nextStop(stop(pushed(now - 160_000, { blankSince: now - 90_000 })), [], now).action, "end");
 });
 
 test("an empty board waits out the blank tolerance, then ends and removes the stop activity", async () => {
@@ -137,7 +138,7 @@ test("an empty board waits out the blank tolerance, then ends and removes the st
   assert.deepEqual(ref.data, {});
 });
 
-test("LTA down: the last polled times are re-sent before the stale date, departed buses drop, and it ends after 5 minutes", async () => {
+test("LTA down: the last polled times are re-sent before the stale date, departed buses drop, and it is never ended for the outage", async () => {
   const ref = memoryRef({ s: stop(pushed(now - 120_000)) });
   const pushes = [];
   const options = { ref, accountKey: "k", apns: { send: async (push) => { pushes.push(push); return { status: 200 }; } }, fetcher: async () => { throw new Error("LTA 503 for 83139"); }, log: {} };
@@ -154,13 +155,27 @@ test("LTA down: the last polled times are re-sent before the stale date, departe
   await pollRound({ ...options, now: () => now + 180_000 });
   assert.equal(pushes.length, 2);
   assert.deepEqual(pushes[1].payload.aps["content-state"].arrivals.map((entry) => entry.service), ["43", "15"]);
-  await pollRound({ ...options, now: () => now + 300_000 });
-  assert.equal(pushes.length, 3);
-  assert.equal(pushes[2].payload.aps.event, "end");
+  await pollRound({ ...options, now: () => now + 400_000 });
+  assert.ok(pushes.every((push) => push.payload.aps.event !== "end"));
+  assert.ok(ref.data.s);
+  await pollRound({ ...options, now: () => now + 600_000 });
+  assert.equal(pushes.at(-1).payload.aps.event, "end");
   assert.deepEqual(ref.data, {});
 });
 
-test("LTA coming back clears the outage, so a later outage gets its full 5 minutes", async () => {
+test("LTA refusing every poll of a new stop activity never ends it before its expiry", async () => {
+  const ref = memoryRef({ s: stop({ createdAt: now }) });
+  const pushes = [];
+  const options = { ref, accountKey: "k", apns: { send: async (push) => { pushes.push(push); return { status: 200 }; } }, fetcher: async () => { throw new Error("LTA 403 for 83139"); }, log: {} };
+  for (let at = now; at < now + 600_000; at += 20_000) await pollRound({ ...options, now: () => at });
+  assert.equal(pushes.length, 0);
+  assert.ok(ref.data.s);
+  await pollRound({ ...options, fetcher: async () => board, now: () => now + 590_000 });
+  assert.equal(pushes.length, 1);
+  assert.equal(pushes[0].payload.aps.event, "update");
+});
+
+test("LTA coming back clears the outage, so a later outage starts its own count", async () => {
   const ref = memoryRef({ s: stop(pushed(now - 20_000, { failingSince: now - 200_000 })) });
   const options = { ref, accountKey: "k", apns: { send: async () => ({ status: 200 }) }, log: {} };
   await pollRound({ ...options, fetcher: async () => board, now: () => now });
@@ -175,10 +190,10 @@ test("ends at its expiry, and never lives past 30 minutes", () => {
   assert.equal(nextStop(stop({ expires: now + 3_600_000, createdAt: now - 31 * 60_000 }), board, now).action, "end");
 });
 
-test("a far first bus is polled less often", () => {
+test("a stop is polled every round however far away its first bus is", () => {
   const services = [{ ServiceNo: "15", NextBus: bus(now + 15 * 60_000) }];
-  assert.ok(nextStop(stop(), services, now).nextPollAt > now);
-  assert.equal(nextStop(stop(), board, now).nextPollAt, now);
+  assert.equal(nextStop(stop(), services, now).nextPollAt, null);
+  assert.equal(nextStop(stop(), board, now).nextPollAt, null);
 });
 
 

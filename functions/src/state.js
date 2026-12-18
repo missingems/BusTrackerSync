@@ -7,13 +7,10 @@ const ARRIVED_WINDOW = 60_000;
 const LINGERING = 120_000;
 const STALE_AFTER = 180_000;
 const STALE_MARGIN = 30_000;
-const OUTAGE_LIMIT = 5 * 60_000;
 const SHOWN_AFTER_DUE = 60_000;
 const MAX_LIFETIME = 30 * 60_000;
 const REPUSH_EVERY = 120_000;
 const SHIFT_THRESHOLD = 10_000;
-const FAR = 10 * 60_000;
-const FAR_POLL = 50_000;
 const STOP_BUSES = 5;
 const STOP_WINDOW = 20 * 60_000;
 const DEPARTED_AFTER = 30_000;
@@ -30,11 +27,16 @@ const STOP_ALERT_GONE = 300_000;
 const STOP_ALERT_FRESH = 180_000;
 const STOP_ALERT_PER_SERVICE = 3;
 const STOP_ALERT_TRACKED = 40;
+const STOP_ALERT_GAP = 120_000;
 const SERVICE_NO = /^[0-9A-Za-z]{1,5}$/;
 const ARRIVING = 60_000;
 const MAX_LEAD = 20;
 const MAX_LEADS = 3;
 const isLead = (lead) => Number.isInteger(lead) && lead >= 0 && lead <= MAX_LEAD;
+const STOP_LEAD = 100;
+const MAX_STOP_LEAD = 5;
+const isStopLead = (lead) => Number.isInteger(lead) && lead > STOP_LEAD && lead <= STOP_LEAD + MAX_STOP_LEAD;
+const STOP_LEAD_FALLBACK = 90_000;
 const FOLLOW = 120_000;
 
 function staleDate(now) {
@@ -43,10 +45,6 @@ function staleDate(now) {
 
 function nearlyStale(registration, now) {
   return now - (registration.lastPushAt ?? registration.createdAt ?? now) >= STALE_AFTER - STALE_MARGIN;
-}
-
-function nextPollAt(arrival, now) {
-  return arrival - now > FAR ? now + FAR_POLL : now;
 }
 
 function minutesAway(arrival, at) {
@@ -122,6 +120,7 @@ function arrivedEnd(registration, now) {
   const last = registration.last ?? {};
   return {
     action: "end",
+    why: "arrived",
     tracked: registration.tracked,
     contentState: contentState({ load: last.load, vehicle: last.vehicle, arrival: registration.tracked, since: registration.since, hasArrived: true }),
     dismissalDate: now + LINGERING,
@@ -132,6 +131,7 @@ function vanishedBus(registration, now) {
   if (registration.token != null && registration.last?.blank === true && nearlyStale(registration, now)) {
     return {
       action: "end",
+      why: "bus left LTA list",
       tracked: registration.tracked,
       contentState: contentState({ since: registration.since, hasArrived: false }),
       dismissalDate: now,
@@ -151,20 +151,29 @@ function vanishedBus(registration, now) {
 }
 
 function busOver(registration, now) {
-  return registration.replaced || now - registration.createdAt > MAX_LIFETIME || registration.tracked < now - 10 * 60_000;
+  if (registration.replaced) return "replaced";
+  if (now - registration.createdAt > MAX_LIFETIME) return "30 min limit";
+  if (registration.tracked < now - 10 * 60_000) return "bus 10 min past";
+  return null;
 }
 
 function stopOver(registration, now) {
-  return registration.replaced || now >= registration.expires || now - registration.createdAt > MAX_LIFETIME;
+  if (registration.replaced) return "replaced";
+  if (now >= registration.expires) return "expired";
+  if (now - registration.createdAt > MAX_LIFETIME) return "30 min limit";
+  return null;
 }
 
 function endedWithoutData(registration, now) {
   if (registration.kind === "stop") {
-    return stopOver(registration, now) ? { action: "end", contentState: stopState([]), dismissalDate: now } : null;
+    const why = stopOver(registration, now);
+    return why ? { action: "end", why, contentState: stopState([]), dismissalDate: now } : null;
   }
-  if (!busOver(registration, now)) return null;
+  const why = busOver(registration, now);
+  if (!why) return null;
   return {
     action: "end",
+    why,
     tracked: registration.tracked,
     contentState: contentState({ since: registration.since, hasArrived: false }),
     dismissalDate: now,
@@ -175,20 +184,17 @@ function withoutData(registration, now) {
   const over = endedWithoutData(registration, now);
   if (over) return over;
   const failingSince = registration.failingSince ?? now;
-  const quit = registration.kind === "stop"
-    ? { action: "end", contentState: stopState([]), dismissalDate: now }
-    : { action: "end", tracked: registration.tracked, contentState: contentState({ since: registration.since, hasArrived: false }), dismissalDate: now };
-  if (now - failingSince >= OUTAGE_LIMIT) return quit;
-  if (!nearlyStale(registration, now)) return { action: "none", failingSince };
+  const wait = { action: "none", failingSince };
+  if (!nearlyStale(registration, now)) return wait;
 
   if (registration.kind === "stop") {
     const kept = storedArrivals(registration.last).filter(({ time }) => time >= now - DEPARTED_AFTER && time - now <= STOP_WINDOW);
-    if (kept.length === 0) return quit;
+    if (kept.length === 0) return wait;
     return { action: "update", urgent: true, failingSince, last: kept, contentState: stopState(kept), staleDate: staleDate(now) };
   }
 
   const last = registration.last;
-  if (!last || last.blank === true || last.arrival == null || last.arrival < now - SHOWN_AFTER_DUE) return quit;
+  if (!last || last.blank === true || last.arrival == null || last.arrival < now - SHOWN_AFTER_DUE) return wait;
   return {
     action: "update",
     urgent: true,
@@ -205,10 +211,12 @@ function withoutData(registration, now) {
 function next(registration, service, now) {
   const { tracked, since } = registration;
 
-  if (busOver(registration, now)) {
+  const over = busOver(registration, now);
+  if (over) {
     const last = registration.last ?? {};
     return {
       action: "end",
+      why: over,
       tracked,
       contentState: contentState({ ...last, since, hasArrived: false }),
       dismissalDate: now,
@@ -228,6 +236,7 @@ function next(registration, service, now) {
     const gone = rolled ? registration.tracked : chosen.time;
     return {
       action: "end",
+      why: "2 buses served",
       tracked: gone,
       served: served + 1,
       contentState: contentState({
@@ -245,6 +254,7 @@ function next(registration, service, now) {
   if (served >= BUSES_SERVED - 1 && now >= chosen.time) {
     return {
       action: "end",
+      why: "2 buses served",
       tracked: chosen.time,
       served: served + 1,
       contentState: contentState({
@@ -301,7 +311,7 @@ function next(registration, service, now) {
   return {
     action: changed || due || ticked || reached ? "update" : "none",
     urgent,
-    nextPollAt: nextPollAt(chosen.time, now),
+    nextPollAt: null,
     tracked: chosen.time,
     following: after?.time ?? null,
     served,
@@ -318,15 +328,26 @@ function alertLimitFor(registration) {
 }
 
 function alertLeadsFor(registration) {
-  const chosen = Array.isArray(registration.alertLeads)
-    ? [...new Set(registration.alertLeads.filter(isLead))].sort((a, b) => b - a).slice(0, MAX_LEADS)
+  const minutes = Array.isArray(registration.alertLeads)
+    ? [...new Set(registration.alertLeads.filter(isLead))]
     : [];
+  const stops = Array.isArray(registration.alertStopLeads)
+    ? [...new Set(registration.alertStopLeads.map((count) => STOP_LEAD + count).filter(isStopLead))]
+    : [];
+  const chosen = [...minutes, ...stops].sort((a, b) => leadWindow(b) - leadWindow(a) || b - a).slice(0, MAX_LEADS);
   if (chosen.length) return chosen;
   return registration.alertSoon === true ? [2, 0] : [0];
 }
 
 function leadWindow(lead) {
+  if (isStopLead(lead)) return ((lead - STOP_LEAD) * 2 + 1) * 60_000;
   return (lead + 1) * 60_000;
+}
+
+function leadDue(lead, follow, now, away) {
+  if (!isStopLead(lead)) return follow - now < leadWindow(lead);
+  if (away != null) return away <= lead - STOP_LEAD;
+  return follow - now < (lead - STOP_LEAD) * STOP_LEAD_FALLBACK;
 }
 
 function arrivalAlert(registration, service, now) {
@@ -338,10 +359,17 @@ function arrivalAlert(registration, service, now) {
   const before = kept ?? { count: 0, follow: null };
   let follow = before.follow ?? null;
   let pending = Array.isArray(before.pending) ? before.pending.filter((lead) => leads.includes(lead)) : [];
+  let after = Number.isFinite(before.after) ? before.after : null;
+
+  if (follow != null && after != null && !list.some(({ time }) => Math.abs(time - follow) <= FOLLOW)) {
+    const slipped = list.find(({ time }) => time > follow && time < after - ROLLOVER_GAP);
+    if (slipped) follow = slipped.time;
+  }
 
   if (follow != null && now > follow + DEPARTED_AFTER) {
     follow = null;
     pending = [];
+    after = null;
   }
   let followed = null;
   if (follow != null) {
@@ -358,7 +386,7 @@ function arrivalAlert(registration, service, now) {
   let count = before.count ?? 0;
   let fire = null;
 
-  if (follow == null && first && first.time - now < leadWindow(leads[0])) {
+  if (follow == null && first && first.time - now < Math.max(...leads.map(leadWindow))) {
     const open = kept == null ? leads.filter((lead) => first.time >= registration.since + leadWindow(lead)) : leads;
     if (open.length === 0) {
       follow = first.time;
@@ -367,25 +395,27 @@ function arrivalAlert(registration, service, now) {
       follow = first.time;
       followed = first;
       pending = open;
+      after = null;
     }
   }
 
   if (followed && pending.length) {
-    const due = pending.filter((lead) => follow - now < leadWindow(lead));
+    const away = registration.routeStops
+      ? stopsAway(coordinate(followed.bus?.Latitude, followed.bus?.Longitude), registration.routeStops, { etaSeconds: Math.max(0, (follow - now) / 1000) })
+      : null;
+    const due = pending.filter((lead) => leadDue(lead, follow, now, away));
     if (due.length) {
-      const lead = Math.min(...due);
+      const lead = due.reduce((best, value) => (leadWindow(value) < leadWindow(best) ? value : best));
       pending = pending.filter((value) => !due.includes(value));
       const next = list.filter(({ time }) => time > follow + DEPARTED_AFTER).slice(0, 2).map(({ time }) => time);
-      const away = registration.routeStops
-        ? stopsAway(coordinate(followed.bus?.Latitude, followed.bus?.Longitude), registration.routeStops, { etaSeconds: Math.max(0, (follow - now) / 1000) })
-        : null;
+      if (Number.isFinite(next[0])) after = next[0];
       fire = { bus: followed.bus, time: follow, n: count, stage: lead === 0 ? "arr" : "soon", lead, next, ...(away != null ? { stopsAway: away } : {}) };
     }
   }
 
-  const alerts = pending.length ? { count, follow, pending } : { count, follow };
+  const alerts = { count, follow, ...(pending.length ? { pending } : {}), ...(after != null && follow != null ? { after } : {}) };
   const same = (a, b) => a.length === b.length && a.every((value, index) => value === b[index]);
-  const changed = kept == null || kept.count !== count || (kept.follow ?? null) !== follow || !same(Array.isArray(kept.pending) ? kept.pending : [], pending);
+  const changed = kept == null || kept.count !== count || (kept.follow ?? null) !== follow || !same(Array.isArray(kept.pending) ? kept.pending : [], pending) || (kept.after ?? null) !== (alerts.after ?? null);
   return { alerts, fire, changed };
 }
 
@@ -415,24 +445,21 @@ function storedArrivals(last) {
 function nextStop(registration, services, now) {
   const { lastPushAt } = registration;
   const last = registration.last != null ? storedArrivals(registration.last) : lastPushAt != null ? [] : null;
-  if (stopOver(registration, now)) {
-    return { action: "end", contentState: stopState(last ?? []), dismissalDate: now };
+  const over = stopOver(registration, now);
+  if (over) {
+    return { action: "end", why: over, contentState: stopState(last ?? []), dismissalDate: now };
   }
 
   const list = stopArrivals(services, now);
   if (list.length === 0) {
     const blankSince = registration.blankSince ?? now;
-    if (now - blankSince < BLANK_TOLERANCE && !nearlyStale(registration, now)) {
+    if (now - blankSince < BLANK_TOLERANCE) {
       return { action: "none", nextPollAt: null, blankSince };
     }
-    return { action: "end", contentState: stopState([]), dismissalDate: now };
+    return { action: "end", why: "no buses at stop", contentState: stopState([]), dismissalDate: now };
   }
 
   const first = list[0];
-  const watchSpan = registration.alertToken && Number.isInteger(registration.alertWindow)
-    ? Math.max(FAR, leadWindow(registration.alertWindow) + 120_000)
-    : FAR;
-  const poll = first ? (first.time - now > watchSpan ? now + FAR_POLL : now) : now + FAR_POLL;
   const changed = !last
     || last.length !== list.length
     || list.some((entry, i) => entry.service !== last[i].service
@@ -451,7 +478,7 @@ function nextStop(registration, services, now) {
   return {
     action: changed || due || ticked || reached ? "update" : "none",
     urgent,
-    nextPollAt: poll,
+    nextPollAt: null,
     blankSince: null,
     last: list,
     contentState: stopState(list),
@@ -543,7 +570,9 @@ function stopArrivalAlert(registration, services, now) {
 
   let nextCount = count;
   let fire = null;
-  if (picked.length > 0 && picked.some((item) => item.isNew) && count < STOP_ALERT_LIMIT) {
+  const lastAt = Number.isFinite(kept?.at) ? kept.at : null;
+  const cooling = lastAt != null && now - lastAt < STOP_ALERT_GAP && count < STOP_ALERT_LIMIT;
+  if (picked.length > 0 && picked.some((item) => item.isNew) && count < STOP_ALERT_LIMIT && !cooling) {
     nextCount = count + 1;
     const routes = registration.routeStopsByService ?? {};
     const buses = picked.map((item) => {
@@ -561,7 +590,7 @@ function stopArrivalAlert(registration, services, now) {
     fire = { n: nextCount, window: registration.alertWindow, buses };
   }
   for (const item of picked) {
-    if (!item.isNew) continue;
+    if (!item.isNew || cooling) continue;
     tracked[item.service] = [...(tracked[item.service] ?? []), {
       eta: item.time,
       ...(item.following != null ? { next: item.following } : {}),
@@ -588,9 +617,10 @@ function stopArrivalAlert(registration, services, now) {
     const after = nextSeen[key];
     return before.length !== after.length || after.some((entry, index) => !sameSeenEntry(before[index], entry));
   });
+  const at = fire != null ? now : lastAt;
   const changed = fire != null || kept == null || kept.count !== nextCount || shape || moved;
-  const stopAlerts = nextKeys.length ? { count: nextCount, seen: nextSeen } : { count: nextCount };
+  const stopAlerts = { count: nextCount, ...(nextKeys.length ? { seen: nextSeen } : {}), ...(at != null ? { at } : {}) };
   return { stopAlerts, fire, changed };
 }
 
-module.exports = { arrivals, mergedService, endedWithoutData, withoutData, OUTAGE_LIMIT, nearlyStale, STALE_AFTER, STALE_MARGIN, BLANK_TOLERANCE, BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, stopArrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, STOP_ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH, FAR_POLL };
+module.exports = { arrivals, mergedService, endedWithoutData, withoutData, nearlyStale, STALE_AFTER, STALE_MARGIN, BLANK_TOLERANCE, BUSES_SERVED, isNewBus, next, nextStop, arrivalAlert, stopArrivalAlert, alertLeadsFor, MAX_LEAD, MAX_LEADS, ALERT_LIMIT, STOP_ALERT_LIMIT, contentState, appleDate, staleDate, REFERENCE_EPOCH };
