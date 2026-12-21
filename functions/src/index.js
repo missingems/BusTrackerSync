@@ -1,5 +1,6 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const path = require("node:path");
 const { initializeApp } = require("firebase-admin/app");
 const { getDatabase, ServerValue } = require("firebase-admin/database");
 const { onRequest } = require("firebase-functions/v2/https");
@@ -17,6 +18,8 @@ const { fetchForecast, refreshForecasts, makeForecastHandler } = require("./crow
 const { makeStartHandler } = require("./watchStart");
 const { makeAILinkHandler, makeRevoke, sweep } = require("./aiLink");
 const { makeCatalogue, fetchBusStops } = require("./aiStops");
+const { makeLtaGate } = require("./aiLimit");
+const { clientIp } = require("./clientIp");
 const { pollAIRules } = require("./aiRules");
 const { alertFields, stopAlertFields } = require("./alertFields");
 
@@ -58,6 +61,10 @@ const starters = () => getDatabase().ref("liveActivityStarters");
 const aiLinks = () => getDatabase().ref("aiLinks");
 const aiPairing = () => getDatabase().ref("aiPairing");
 const aiRules = () => getDatabase().ref("aiRules");
+const aiOwners = () => getDatabase().ref("aiOwners");
+const aiLta = makeLtaGate({ store: aiPairing });
+let serviceHours = null;
+const aiHours = () => (serviceHours ??= JSON.parse(fs.readFileSync(path.join(__dirname, "..", "data", "serviceHours.json"), "utf8")));
 const aiProStatus = makeProStatus({
   secret: revenueCatKey,
   allow: makeRcGate({
@@ -138,7 +145,7 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI
     if (remembered?.owner && remembered.until > Date.now()) {
       owner = remembered.owner;
     } else {
-      const granted = await aiProStatus(null, customer, { ip: request.ip, scope: id });
+      const granted = await aiProStatus(null, customer, { ip: clientIp(request), scope: id });
       if (granted.limited) {
         console.warn(`Registration refused 429 ${stop ? "stop" : "bus"} ${environment}: subscription check limit`);
         return response.status(429).send("slow down");
@@ -318,6 +325,11 @@ exports.aiLink = onRequest(
     proStatus: aiProStatus,
     stops: aiStops,
     ruleIndex: aiRules,
+    owners: aiOwners,
+    lta: aiLta,
+    hours: aiHours,
+    fetchTrainAlerts: () => fetchServiceAlerts(LTA_ACCOUNT_KEY.value()),
+    crowdForecasts,
     fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
     makeAPNs: () => makeAPNs(),
     revoke: aiRevoke,
@@ -334,7 +346,7 @@ exports.pollAILeaveRules = onSchedule(
       enabled: () => AI_REMINDERS.value() === "on",
       links: aiLinks,
       ruleIndex: aiRules,
-      fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
+      fetchStop: (stopCode) => aiLta.guard(() => fetchStop(stopCode, LTA_ACCOUNT_KEY.value())),
       makeAPNs: () => makeAPNs(),
       emulated,
     });
@@ -345,7 +357,7 @@ exports.pollAILeaveRules = onSchedule(
 exports.sweepAILinks = onSchedule(
   { region: REGION, schedule: "every 60 minutes", timeoutSeconds: 120, maxInstances: 1, secrets: [AI_LINK_SECRET] },
   async () => {
-    const result = await sweep({ links: aiLinks, pairings: aiPairing, ruleIndex: aiRules, revoke: aiRevoke });
+    const result = await sweep({ links: aiLinks, pairings: aiPairing, ruleIndex: aiRules, owners: aiOwners, revoke: aiRevoke });
     if (Object.values(result).some(Boolean)) console.log(JSON.stringify(result));
   },
 );

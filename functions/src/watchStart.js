@@ -1,5 +1,6 @@
 const { next, staleDate } = require("./state");
 const { isDeadToken } = require("./apns");
+const { clientIp } = require("./clientIp");
 
 const STARTER = /^[A-Za-z0-9-]{32,64}$/;
 const TOKEN = /^[0-9a-f]{32,512}$/;
@@ -55,7 +56,7 @@ function makeStartHandler({ starters, owners, activities, endedActivities, proOw
       if (emulated) {
         owner = null;
       } else if (typeof customer === "string" && CUSTOMER.test(customer) && proStatus) {
-        const check = await proStatus(transaction, customer, { ip: request.ip, scope: starter });
+        const check = await proStatus(transaction, customer, { ip: clientIp(request), scope: starter });
         if (check.limited) return response.status(429).send("slow down");
         if (check.unavailable) return response.status(503).send("try again");
         owner = check.owner;

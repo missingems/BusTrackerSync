@@ -6,6 +6,8 @@ const { ALERT_TOKEN } = require("./alertFields");
 const { findStops, planTrip } = require("./aiStops");
 const { validCustomer } = require("./entitlement");
 const { coordinate } = require("./geo");
+const { clientIp } = require("./clientIp");
+const { stationName, stationCodes, forecastLine, crowdSlots, trainStatus, routeFor, hoursFor, tripPush, sgDay, MAX_TRIP_NAME } = require("./aiTools");
 
 const LINK = /^[A-Za-z0-9-]{32,64}$/;
 const STARTER = /^[A-Za-z0-9-]{32,64}$/;
@@ -26,6 +28,11 @@ const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const ENVIRONMENTS = ["sandbox", "production"];
 
 const LINK_LIFETIME = 90 * 24 * 3600 * 1000;
+const PRO_GRACE = 7 * 24 * 3600 * 1000;
+const OWNER_LINKS = 3;
+const CAPS = ["trip"];
+const TRAIN_CACHE = 60_000;
+const STATION_QUERY = /^[A-Za-z0-9 .'-]{2,40}$/;
 const USED_EVERY = 3_600_000;
 const PAIR_WINDOW = 10 * 60 * 1000;
 const MAX_TRIES = 5;
@@ -162,6 +169,19 @@ function markUsed(links, link, at) {
   return links().child(link).transaction((current) => (current === null ? null : current.revoking || at - (current.usedAt ?? 0) < USED_EVERY ? undefined : touched(current, at)));
 }
 
+function freeSlot(owners, owner, link) {
+  if (!owners || typeof owner !== "string") return Promise.resolve();
+  return owners().child(owner).transaction((current) => {
+    if (current === null || !(link in current)) return current === null ? null : undefined;
+    const rest = Object.fromEntries(Object.entries(current).filter(([key]) => key !== link));
+    return Object.keys(rest).length ? rest : null;
+  }).catch(() => {});
+}
+
+function proEnded(record, at) {
+  return typeof record?.proUntil === "number" && at > record.proUntil + PRO_GRACE;
+}
+
 function known(record, grant, at) {
   return alive(record, at) && typeof grant === "string" && Boolean(record.clients?.[grant]);
 }
@@ -242,7 +262,7 @@ function makeRevoke({ url, secret, fetcher = fetch, now = () => Date.now() }) {
   };
 }
 
-async function sweep({ links, pairings, ruleIndex, revoke, now = () => Date.now(), log = console, cap = SWEEP_CAP }) {
+async function sweep({ links, pairings, ruleIndex, owners = null, revoke, now = () => Date.now(), log = console, cap = SWEEP_CAP }) {
   const at = now();
   const result = { pairings: 0, expired: 0, revoked: 0, pending: 0 };
   const stale = (await pairings().orderByChild("createdAt").endAt(at - SWEEP_PAIRING).limitToFirst(cap).get()).val() ?? {};
@@ -273,6 +293,7 @@ async function sweep({ links, pairings, ruleIndex, revoke, now = () => Date.now(
     const ids = Object.keys(record?.rules ?? {});
     if (await finish(link, old)) {
       result.expired += 1;
+      await freeSlot(owners, record.owner, link);
       await dropIndex(ruleIndex, ids);
       continue;
     }
@@ -297,9 +318,10 @@ function describeDays(days) {
 
 const minutesOf = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
 
-function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadStops = async () => null, fetchStop, makeAPNs, revoke, secret, ruleIndex, proStatus, reminders = () => false, emulated = false, now = () => Date.now(), log = console, ids = () => crypto.randomBytes(8).toString("hex") }) {
+function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadStops = async () => null, fetchStop, makeAPNs, revoke, secret, ruleIndex, proStatus, owners = null, lta = { guard: (read) => read() }, hours = () => ({}), fetchTrainAlerts = async () => { throw new Error("no train feed"); }, crowdForecasts = null, reminders = () => false, emulated = false, now = () => Date.now(), log = console, ids = () => crypto.randomBytes(8).toString("hex") }) {
   const unindex = (list) => dropIndex(ruleIndex, list);
   const boards = new Map();
+  let trainCache = null;
 
   function board(stopCode) {
     const cached = boards.get(stopCode);
@@ -309,12 +331,12 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
       if (boards.size > BOARD_ENTRIES && at - entry.at >= BOARD_CACHE) boards.delete(key);
     }
     const entry = { at };
-    entry.promise = Promise.resolve().then(() => fetchStop(stopCode)).then(
+    entry.promise = Promise.resolve().then(() => lta.guard(() => fetchStop(stopCode))).then(
       (services) => ({ at, services }),
       (error) => {
         if (boards.get(stopCode) === entry) boards.delete(stopCode);
-        log.warn?.(`aiLink ${/LTA \d+/.exec(String(error?.message))?.[0] ?? "LTA unavailable"}`);
-        return null;
+        if (!error?.busy) log.warn?.(`aiLink ${/LTA \d+/.exec(String(error?.message))?.[0] ?? "LTA unavailable"}`);
+        return { failed: error?.busy ? "busy" : "unavailable" };
       },
     );
     boards.set(stopCode, entry);
@@ -336,6 +358,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
   function use(link, grant, at, apply) {
     return mutate(link, (current) => {
       if (!known(current, grant, at)) return { out: UNLINKED };
+      if (proEnded(current, at)) return { out: { error: "pro_ended" } };
       const done = apply(current);
       if (!done.record) return done;
       const clients = { ...done.record.clients, [grant]: { ...done.record.clients[grant], lastUsedAt: at } };
@@ -350,6 +373,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
   async function discard(link) {
     const record = (await links().child(link).get()).val();
     const dropped = Object.keys(record?.rules ?? {});
+    await release(record?.owner, link);
     try {
       await revoke({ link });
     } catch (error) {
@@ -364,6 +388,31 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     return true;
   }
 
+  const release = (owner, link) => freeSlot(owners, owner, link);
+
+  async function claimSlot(owner, link, at, { force }) {
+    if (!owners || typeof owner !== "string") return true;
+    const slot = owners().child(owner);
+    const listed = (await slot.get()).val() ?? {};
+    const dead = [];
+    for (const other of Object.keys(listed)) {
+      if (other === link) continue;
+      const record = (await links().child(other).get()).val();
+      if (!alive(record, at) || record.owner !== owner) dead.push(other);
+    }
+    let granted = false;
+    await slot.transaction((current) => {
+      granted = false;
+      const entries = { ...(current ?? {}) };
+      for (const key of dead) delete entries[key];
+      if (!(link in entries) && Object.keys(entries).length >= OWNER_LINKS && !force) return current === null ? null : undefined;
+      granted = true;
+      entries[link] = at;
+      return entries;
+    });
+    return granted;
+  }
+
   async function authed(body, at) {
     if (!LINK.test(body.link ?? "") || !validSecret(body.secret)) return { bad: true };
     const record = (await links().child(body.link).get()).val();
@@ -373,9 +422,10 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
 
   async function put(body, response, at, ip) {
     const { link, secret: given, alertToken, environment, transaction, customer, starter, allow, device, takeover } = body;
+    const caps = body.caps === undefined ? [] : Array.isArray(body.caps) && body.caps.length <= 8 && body.caps.every((cap) => typeof cap === "string" && CAPS.includes(cap)) ? [...new Set(body.caps)] : null;
     const favourites = body.favourites === undefined && body.shared != null ? favouritesFrom(body.shared) ?? { folders: [] } : favouritesFrom(body.favourites);
     const valid = LINK.test(link ?? "") && validSecret(given) && ALERT_TOKEN.test(alertToken ?? "") && ENVIRONMENTS.includes(environment)
-      && DEVICE.test(device ?? "") && (takeover == null || typeof takeover === "boolean") && (starter == null || STARTER.test(starter)) && typeof allow?.alerts === "boolean" && typeof allow?.live === "boolean" && favourites;
+      && DEVICE.test(device ?? "") && (takeover == null || typeof takeover === "boolean") && (starter == null || STARTER.test(starter)) && typeof allow?.alerts === "boolean" && typeof allow?.live === "boolean" && favourites && caps;
     if (!valid) return response.status(400).send("bad link");
 
     let existing = (await links().child(link).get()).val();
@@ -401,6 +451,8 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
       return response.status(403).send("not pro");
     }
 
+    if (!(await claimSlot(owner ?? null, link, at, { force: Boolean(current) || emulated }))) return response.status(422).json({ error: "too_many_links" });
+
     let outcome = "denied";
     await links().child(link).transaction((record) => {
       outcome = "denied";
@@ -424,6 +476,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
         proUntil: check.expires ?? null,
         starter: starter ?? null,
         allow: { alerts: allow.alerts, live: allow.live },
+        caps: caps.length ? caps : null,
         favourites: favourites.folders.length ? favourites : null,
         clients: base?.clients ?? null,
         counters: base?.counters ?? null,
@@ -434,6 +487,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
       };
       return { ...next, rules: base?.rules ?? null };
     });
+    if (!current && outcome !== "created" && outcome !== "replaced") await release(owner, link);
     if (outcome === "denied") return response.status(404).send("not found");
     if (outcome === "busy") return response.status(503).send("try again");
     if (outcome === "other") return response.status(409).json({ error: "other_device" });
@@ -493,7 +547,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
   }
 
   async function peek(request, body, response, at) {
-    const address = request.ip ?? "unknown";
+    const address = clientIp(request);
     const key = `${PEEK_KEY}${sha(`${secret() ?? ""}|${address}`).slice(0, 32)}`;
     const bucket = Math.floor(at / 60_000);
     let allowed = false;
@@ -530,7 +584,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
 
   async function app(request, response) {
     const at = now();
-    if (request.method === "PUT") return put(request.body ?? {}, response, at, request.ip);
+    if (request.method === "PUT") return put(request.body ?? {}, response, at, clientIp(request));
     if (request.method !== "POST" && request.method !== "DELETE") return response.status(405).end();
     const body = request.body ?? {};
     if (request.method === "POST" && body.action === "peek") return peek(request, body, response, at);
@@ -598,6 +652,21 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
         pairing: (pairing?.expires ?? 0) > at,
         ...(DEVICE.test(body.device ?? "") ? { owner: Boolean(found.record.device) && same(body.device, found.record.device) } : {}),
       });
+    }
+    if (action === "removeReminder") {
+      if (!RULE_ID.test(body.id ?? "")) return response.status(400).send("bad request");
+      let removed = false;
+      await mutate(link, (current) => {
+        removed = false;
+        if (!alive(current, at)) return { out: null };
+        const rules = current.rules ?? {};
+        if (!(body.id in rules)) return { out: false };
+        const rest = Object.fromEntries(Object.entries(rules).filter(([id]) => id !== body.id));
+        removed = true;
+        return { out: true, record: { ...current, rules: Object.keys(rest).length ? rest : null } };
+      });
+      if (removed) await unindex([body.id]);
+      return response.status(204).end();
     }
     if (action === "remove") {
       if (!GRANT.test(grant ?? "")) return response.status(400).send("bad request");
@@ -723,8 +792,8 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     }
     if (!fail && viaBoard) {
       const fetched = await board(body.stop_code);
-      const names = fetched ? fetched.services.map((service) => service.ServiceNo) : [];
-      fail = !fetched ? "unavailable" : !stop && !names.length ? "unknown_stop" : withService && !names.includes(body.service) ? "unknown_service" : null;
+      const names = fetched.failed ? [] : fetched.services.map((service) => service.ServiceNo);
+      fail = fetched.failed ? fetched.failed : !stop && !names.length ? "unknown_stop" : withService && !names.includes(body.service) ? "unknown_service" : null;
       stop = { code: body.stop_code, name: stop?.name ?? body.stop_code, road: stop?.road ?? "", services: names };
     }
     return fail ? { fail } : { stop };
@@ -778,13 +847,13 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     const wanted = body.services ?? null;
     if (invalid) return invalid;
     if (wanted !== null && !(Array.isArray(wanted) && wanted.length <= MAX_SERVICES && wanted.every((service) => typeof service === "string" && SERVICE.test(service)))) return { error: "invalid", field: "services" };
+    const out = await readCharge(body.link, body.grant, at, () => ({ ok: true }));
+    if (!out.ok) return out;
     const located = await locate(body, at, false);
     if (located.unlinked) return UNLINKED;
     if (located.fail) return { error: located.fail };
-    const out = await readCharge(body.link, body.grant, at, () => ({ ok: true }));
-    if (!out.ok) return out;
     const fetched = await board(body.stop_code);
-    if (!fetched) return { error: "unavailable" };
+    if (fetched.failed) return { error: fetched.failed };
     const names = wanted ? [...new Set(wanted)] : located.stop.services;
     if (names.some((name) => !located.stop.services.includes(name) && !fetched.services.some((service) => service.ServiceNo === name))) return { error: "unknown_service" };
     return {
@@ -818,7 +887,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     });
     if (!gate.open) return gate;
     const fetched = await board(body.stop_code);
-    if (!fetched) return { sent: false, reason: "unavailable" };
+    if (fetched.failed) return { sent: false, reason: "unavailable" };
     const buses = upcoming(fetched.services.find((service) => service.ServiceNo === body.service), at);
     if (!buses.length) return { sent: false, reason: "no_bus" };
 
@@ -887,7 +956,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
         params: { stopCode: body.stop_code, service: body.service, stopName: claim.info.name, road: claim.info.road },
         fetchStop: async (code) => {
           const fetched = await board(code);
-          if (!fetched) throw new Error("LTA unavailable");
+          if (fetched.failed) throw new Error("LTA unavailable");
           return fetched.services;
         },
         makeAPNs,
@@ -962,6 +1031,122 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     return out;
   }
 
+  function tripName(value) {
+    if (value === undefined || value === null) return null;
+    const clean = text(value);
+    return clean && Array.from(clean).length <= MAX_TRIP_NAME ? clean : false;
+  }
+
+  async function openTrip(body, at) {
+    const to = tripEnd(body.to);
+    const from = body.from === undefined || body.from === null ? null : tripEnd(body.from);
+    const toName = tripName(body.to_name);
+    const fromName = tripName(body.from_name);
+    if (!to) return { error: "invalid", field: "to" };
+    if (body.from !== undefined && body.from !== null && !from) return { error: "invalid", field: "from" };
+    if (toName === false) return { error: "invalid", field: "to_name" };
+    if (fromName === false) return { error: "invalid", field: "from_name" };
+    const ends = [to, from].filter(Boolean);
+    if (ends.some((end) => end.stop_code !== undefined)) {
+      const map = await loadStops();
+      if (map && ends.some((end) => end.stop_code !== undefined && !map.get(end.stop_code))) return { error: "unknown_stop" };
+    }
+    let claim = null;
+    const out = await use(body.link, body.grant, at, (current) => {
+      if (!current.allow?.alerts || !current.alertToken) return { out: { sent: false, reason: "alerts_off" } };
+      if (!current.caps?.includes("trip")) return { out: { sent: false, reason: "app_update" } };
+      const counters = charge(current.counters, "alert", at);
+      if (!counters) return { out: { sent: false, reason: "rate_limited" } };
+      claim = { before: current.counters?.alert ?? null, token: current.alertToken, environment: current.environment, client: current.clients[body.grant].name ?? "" };
+      return { out: { claimed: true }, record: { ...current, counters } };
+    });
+    if (!out.claimed) return out;
+    const push = tripPush({ link: body.link, from, to, fromName, toName, client: claim.client, now: at });
+    const apns = makeAPNs();
+    let sent;
+    try {
+      sent = await apns.send({ token: claim.token, environment: claim.environment, pushType: "alert", priority: 10, headers: push.headers, payload: push.payload, timeout: ALERT_TIMEOUT });
+    } catch {
+      sent = { status: 0, reason: "error" };
+    } finally {
+      apns.close();
+    }
+    log.info?.(`aiLink trip APNs ${sent.status} ${sent.reason ?? ""}`.trim());
+    if (sent.status === 200) return { sent: true };
+    await giveBack(body.link, body.grant, "alert", at, claim.before);
+    if (isGone(sent)) {
+      await mutate(body.link, (current) => (current.alertToken === claim.token ? { out: true, record: { ...current, alertToken: null } } : { out: null }));
+      return { sent: false, reason: "alerts_off" };
+    }
+    return { sent: false, reason: "unavailable" };
+  }
+
+  async function trainStatusTool(body, at) {
+    const out = await readCharge(body.link, body.grant, at, () => ({ ok: true }));
+    if (!out.ok) return out;
+    let raw = trainCache && at - trainCache.at < TRAIN_CACHE ? trainCache.body : null;
+    if (!raw) {
+      try {
+        raw = await lta.guard(() => fetchTrainAlerts());
+      } catch (error) {
+        if (!error?.busy) log.warn?.(`aiLink ${/LTA \d+/.exec(String(error?.message))?.[0] ?? "train feed unavailable"}`);
+        return { error: error?.busy ? "busy" : "unavailable" };
+      }
+      trainCache = { at, body: raw };
+    }
+    const status = trainStatus(raw);
+    return status ? { ...status, as_of: at } : { error: "unavailable" };
+  }
+
+  async function trainCrowdTool(body, at) {
+    const query = body.station;
+    if (typeof query !== "string" || !STATION_QUERY.test(query.trim())) return { error: "invalid", field: "station" };
+    const out = await readCharge(body.link, body.grant, at, () => ({ ok: true }));
+    if (!out.ok) return out;
+    const codes = stationCodes(query);
+    if (!codes) return { error: "unknown_station" };
+    if (!crowdForecasts) return { error: "unavailable" };
+    const today = sgDay(at);
+    const found = [];
+    for (const code of codes) {
+      const line = forecastLine(code);
+      if (!line) continue;
+      const entry = (await crowdForecasts().child(line).get()).val();
+      if (!entry?.body || entry.day !== today) continue;
+      const slots = crowdSlots(entry.body, code, at);
+      if (slots) found.push({ code, line, slots });
+    }
+    return found.length ? { station: stationName(codes[0]), stations: found } : { error: "unavailable" };
+  }
+
+  async function serviceRouteTool(body, at) {
+    const invalid = serviceArgs(body);
+    if (invalid) return invalid;
+    const out = await readCharge(body.link, body.grant, at, () => ({ ok: true }));
+    if (!out.ok) return out;
+    const map = await loadStops();
+    if (!map || map.servicesKnown === false) return { error: "unavailable" };
+    return routeFor(map, body.service) ?? { error: "unknown_service" };
+  }
+
+  async function serviceHoursTool(body, at) {
+    const invalid = stopArgs(body);
+    if (invalid) return invalid;
+    if (body.service !== undefined && body.service !== null && !SERVICE.test(body.service)) return { error: "invalid", field: "service" };
+    const service = body.service ?? null;
+    const out = await readCharge(body.link, body.grant, at, () => ({ ok: true }));
+    if (!out.ok) return out;
+    const map = await loadStops();
+    const stop = map?.get(body.stop_code) ?? null;
+    const rows = hoursFor(hours(), body.stop_code, service);
+    if (!rows.length) {
+      if (map && !stop) return { error: "unknown_stop" };
+      if (service && stop) return { error: "unknown_service" };
+      if (!map) return { error: "unavailable" };
+    }
+    return { stop_code: body.stop_code, stop_name: stop?.name ?? body.stop_code, services: rows };
+  }
+
   const operations = {
     "pairing.create": createPairing,
     "pairing.status": pairingStatus,
@@ -972,6 +1157,11 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     "tool.find_stops": findStopsTool,
     "tool.plan_trip": planTripTool,
     "tool.get_arrivals": getArrivals,
+    "tool.get_train_status": trainStatusTool,
+    "tool.get_train_crowd": trainCrowdTool,
+    "tool.get_service_route": serviceRouteTool,
+    "tool.get_service_hours": serviceHoursTool,
+    "tool.open_trip_on_phone": openTrip,
     "tool.send_leave_alert": sendLeaveAlert,
     "tool.start_live_activity": startLive,
     "tool.set_leave_reminder": setReminder,
@@ -1007,4 +1197,4 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
   };
 }
 
-module.exports = { makeAILinkHandler, makeRevoke, sweep, dropIndex, markUsed, leavePush, charge, refund, shared, favouritesFrom, signature, verified, alive, LINK_LIFETIME };
+module.exports = { PRO_GRACE, OWNER_LINKS, proEnded, makeAILinkHandler, makeRevoke, sweep, dropIndex, markUsed, leavePush, charge, refund, shared, favouritesFrom, signature, verified, alive, LINK_LIFETIME };
