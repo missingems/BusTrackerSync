@@ -165,6 +165,8 @@ test("caps are validated and stored, and open_trip_on_phone needs the trip cap",
   for (const caps of ["trip", ["nope"], [1], Array(9).fill("trip")]) assert.equal((await context.call("PUT", putBody({ caps }))).statusCode, 400, JSON.stringify(caps));
   assert.equal((await context.call("PUT", putBody({ caps: undefined }))).statusCode, 204);
   assert.equal(context.record().caps, null);
+  assert.equal((await context.call("PUT", putBody({ caps: [] }))).statusCode, 204);
+  assert.equal(context.record().caps, null);
   await context.internal({ op: "grant.created", link: LINK, grant: GRANT, client: "Claude" });
   assert.deepEqual(await context.tool("tool.open_trip_on_phone", { to: { stop_code: "22222" } }), { sent: false, reason: "app_update" });
   assert.equal(context.pushes.length, 0);
@@ -316,7 +318,7 @@ test("train status reads the live feed once a minute and names the stations", as
   const context = await linked();
   const result = await context.tool("tool.get_train_status");
   assert.equal(result.status, "disrupted");
-  assert.deepEqual(result.lines, [{ line: "EWL", direction: "Pasir Ris", from: "Paya Lebar", to: "Kallang", stations: 3, free_bus: "some_stations" }]);
+  assert.deepEqual(result.lines, [{ line: "NEL", direction: "Punggol", from: "HarbourFront", to: "Dhoby Ghaut", stations: 5, free_bus: "some_stations" }]);
   assert.equal(result.as_of, NOW);
   await context.tool("tool.get_train_status");
   assert.equal(context.state.trainReads, 1);

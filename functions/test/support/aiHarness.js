@@ -35,7 +35,7 @@ function fakeResponse() {
 const alertsBody = {
   value: {
     Status: 2,
-    AffectedSegments: [{ Line: "EWL", Direction: "Pasir Ris", Stations: "EW8,EW9,EW10", FreePublicBus: "EW8,EW9" }],
+    AffectedSegments: [{ Line: "NEL", Direction: "Punggol", Stations: "NE1,NE3,NE4,NE5,NE6", FreePublicBus: "NE1,NE3" }],
   },
 };
 
