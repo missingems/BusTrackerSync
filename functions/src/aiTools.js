@@ -6,6 +6,8 @@ const SGT = 8 * 3600 * 1000;
 const FORECAST_LINES = { NS: "NSL", EW: "EWL", CG: "CGL", NE: "NEL", CC: "CCL", CE: "CEL", DT: "DTL", TE: "TEL", BP: "BPL", STC: "SLRT", SE: "SLRT", SW: "SLRT", PTC: "PLRT", PE: "PLRT", PW: "PLRT" };
 const STATION_CODE = /^([A-Z]{2,3})(\d{0,2})$/;
 const LEVELS = { l: "low", m: "moderate", h: "high" };
+const LEVEL_NAMES = Object.values(LEVELS);
+const FREE_BUS = ["none", "some_stations", "island_wide"];
 const MAX_SLOTS = 48;
 const AFTER_MIDNIGHT = 240;
 const PAST_SLOTS = 15 * 60_000;
@@ -73,7 +75,7 @@ function trainStatus(body) {
       from: first ? STATIONS[first] ?? first : null,
       to: last ? STATIONS[last] ?? last : null,
       stations: disruption.stations.length,
-      free_bus: disruption.islandWide ? "island_wide" : disruption.freeBus > 0 ? "some_stations" : "none",
+      free_bus: disruption.islandWide ? FREE_BUS[2] : disruption.freeBus > 0 ? FREE_BUS[1] : FREE_BUS[0],
     };
   });
   return { status: lines.length ? "disrupted" : "normal", lines };
@@ -137,4 +139,4 @@ function tripPush({ link, from, to, fromName, toName, client = "", now }) {
 
 const stationName = (code) => STATIONS[code] ?? code;
 
-module.exports = { stationName, stationCodes, forecastLine, crowdSlots, trainStatus, routeFor, hoursFor, tripPush, sgIso, sgDay, MAX_TRIP_NAME };
+module.exports = { LEVEL_NAMES, FREE_BUS, stationName, stationCodes, forecastLine, crowdSlots, trainStatus, routeFor, hoursFor, tripPush, sgIso, sgDay, MAX_TRIP_NAME };

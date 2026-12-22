@@ -63,7 +63,7 @@ function setup({ owner = "owner1", limit = 40, cap = true, hours = hoursTable } 
   const pushes = [];
   const revokes = [];
   const fetches = [];
-  const state = { stopLoads: 0, status: null, revokeFails: false, lta: "ok", push: { status: 200, reason: null }, train: "ok", trainReads: 0 };
+  const state = { alerts: null, stopLoads: 0, status: null, revokeFails: false, lta: "ok", push: { status: 200, reason: null }, train: "ok", trainReads: 0 };
   const bus = (seconds) => ({ EstimatedArrival: new Date(clock.at + seconds * 1000).toISOString(), Load: "SEA", Type: "DD" });
   const lta = makeLtaGate({ store: () => data.pairings, now: () => clock.at, limit, log: { info() {}, warn() {} } });
   const handler = makeAILinkHandler({
@@ -79,7 +79,7 @@ function setup({ owner = "owner1", limit = 40, cap = true, hours = hoursTable } 
       state.trainReads += 1;
       if (state.train === "down") throw new Error("LTA 500 for TrainServiceAlerts");
       if (state.train === "refused") throw new Error("LTA 403 for TrainServiceAlerts");
-      return alertsBody;
+      return state.alerts ?? alertsBody;
     },
     proOwner: async (transaction) => (transaction === "pro" ? owner : null),
     proStatus: async (transaction, customer, extra) => (state.status ? state.status(transaction, customer, extra) : { owner: transaction === "pro" ? owner : null, expires: null }),
