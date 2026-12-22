@@ -182,13 +182,16 @@ test("open_trip_on_phone sends one push with the trip in the payload and no web 
   assert.equal(context.pushes.length, 1);
   const push = context.pushes[0];
   assert.equal(push.token, TOKEN);
-  assert.deepEqual(push.payload.aiTrip, { from: "1.30400,103.83200", to: "22222", toName: "Toa Payoh", fromName: "Orchard" });
+  assert.deepEqual(push.payload.aiTrip, { from: "1.30400,103.83200", to: "22222", toName: "Aft Orchard Rd", fromName: "Orchard" });
   assert.equal(push.payload.aps.alert["title-loc-key"], "AITripTitle");
-  assert.deepEqual(push.payload.aps.alert["title-loc-args"], ["Toa Payoh"]);
+  assert.deepEqual(push.payload.aps.alert["title-loc-args"], ["Aft Orchard Rd"]);
   assert.equal(push.payload.aps.alert["loc-key"], "AITripBody");
   assert.equal(push.payload.aps.alert["subtitle-loc-args"][0], "Claude");
   assert.ok(!JSON.stringify(push).includes("http"));
-  assert.ok(!JSON.stringify(push).toLowerCase().includes("go"));
+  assert.deepEqual(Object.keys(push.payload).sort(), ["aiTrip", "aps"]);
+  assert.deepEqual(Object.keys(push.payload.aps).sort(), ["alert", "interruption-level", "sound", "thread-id"]);
+  assert.equal(push.payload.aps.category, undefined);
+  assert.deepEqual(Object.keys(push.payload.aiTrip).sort(), ["from", "fromName", "to", "toName"]);
   assert.match(push.headers["apns-collapse-id"], /^ai-trip-[0-9a-f]{16}$/);
   assert.equal(push.headers["apns-expiration"], String(Math.floor(NOW / 1000) + 3600));
   const plain = await (async () => {
@@ -381,8 +384,9 @@ test("first and last bus times come with a next day flag and null for a day with
   assert.equal(result.stop_name, "Orchard Stn");
   assert.deepEqual((await context.tool("tool.get_service_hours", { stop_code: "09037", service: "14" })).services.map((row) => row.service), ["14"]);
   assert.deepEqual(await context.tool("tool.get_service_hours", { stop_code: "77777" }), { error: "unknown_stop" });
-  assert.deepEqual(await context.tool("tool.get_service_hours", { stop_code: "09037", service: "99" }), { error: "unknown_service" });
-  assert.deepEqual((await context.tool("tool.get_service_hours", { stop_code: "83139" })).services, []);
+  assert.deepEqual(await context.tool("tool.get_service_hours", { stop_code: "09037", service: "99" }), { error: "hours_unknown" });
+  assert.deepEqual(await context.tool("tool.get_service_hours", { stop_code: "09037", service: "36" }), { error: "unknown_service" });
+  assert.deepEqual(await context.tool("tool.get_service_hours", { stop_code: "83139" }), { error: "hours_unknown" });
 });
 
 test("get_arrivals charges before it looks the stop up, so unknown stops cost a read", async () => {
@@ -423,4 +427,165 @@ test("a refusal from LTA pauses every instance through the shared counter, not o
   assert.equal(await second.guard(async () => "read"), "read");
   await assert.rejects(first.guard(async () => { throw new Error("LTA 500 for 09037"); }), /LTA 500/);
   assert.equal(await second.guard(async () => "again"), "again");
+});
+
+const REVIEW_HOURS = { "09037": { 14: [330, 1425, 340, 1420, 350, 1410], 51: [11, 29, 3, 20, -1, -1], 99: [-1, -1, -1, -1, -1, -1] } };
+
+test("hours that start and end after midnight are flagged as the next day", async () => {
+  const context = await linked({ hours: REVIEW_HOURS });
+  const rows = (await context.tool("tool.get_service_hours", { stop_code: "09037" })).services;
+  const night = rows.find((row) => row.service === "51");
+  assert.deepEqual(night.weekday, { first: "00:11", last: "00:29", last_next_day: true });
+  assert.deepEqual(night.saturday, { first: "00:03", last: "00:20", last_next_day: true });
+  assert.equal(rows.find((row) => row.service === "14").weekday.last_next_day, false);
+});
+
+test("hours that are not known are reported as not known, never as a bus that does not call", async () => {
+  const context = await linked({ hours: REVIEW_HOURS });
+  assert.deepEqual(await context.tool("tool.get_service_hours", { stop_code: "09037", service: "174" }), { error: "hours_unknown" });
+  assert.deepEqual(await context.tool("tool.get_service_hours", { stop_code: "83139" }), { error: "hours_unknown" });
+  assert.deepEqual(await context.tool("tool.get_service_hours", { stop_code: "09037", service: "36" }), { error: "unknown_service" });
+  const unknown = (await context.tool("tool.get_service_hours", { stop_code: "09037", service: "99" })).services[0];
+  assert.deepEqual([unknown.weekday, unknown.saturday, unknown.sunday], [null, null, null]);
+});
+
+const trip = (body) => ({ to: { stop_code: "22222" }, ...body });
+
+test("open_trip_on_phone names a stop from the catalogue and ignores the name it was given", async () => {
+  const context = await linked();
+  await context.tool("tool.open_trip_on_phone", { to: { stop_code: "22222" }, from: { stop_code: "09037" }, to_name: "Free money at example", from_name: "Anything" });
+  const push = context.pushes[0].payload;
+  assert.deepEqual(push.aiTrip, { from: "09037", to: "22222", toName: "Aft Orchard Rd", fromName: "Orchard Stn" });
+  assert.deepEqual(push.aps.alert["title-loc-args"], ["Aft Orchard Rd"]);
+  const bare = await linked();
+  await bare.tool("tool.open_trip_on_phone", { to: { stop_code: "09037" } });
+  assert.deepEqual(bare.pushes[0].payload.aps.alert["title-loc-args"], ["Orchard Stn"]);
+});
+
+test("open_trip_on_phone accepts plain names for a coordinate and refuses web addresses and hidden characters", async () => {
+  const good = ["Marina Bay", "Toa Payoh Hub", "Blk 123 #04-56", "St. Andrew's Rd", "Raffles Place (exit B)", "HarbourFront & Vivo", "Dhoby Ghaut–Bugis", "樟宜机场"];
+  for (const name of good) {
+    const context = await linked();
+    const result = await context.tool("tool.open_trip_on_phone", { to: { lat: 1.28, lon: 103.85 }, to_name: name });
+    assert.equal(result.sent, true, name);
+    assert.equal(context.pushes[0].payload.aiTrip.toName, name);
+  }
+  const bad = ["https://evil.test", "http://x.test/a", "visit evil.com now", "www.example.org", "name\u202Eevil", "a\u2066b", "a\u200Bb", "a\nb", "<b>x</b>", "x".repeat(61), "   ", "a/b", "a:b", "a@b", "a%20b", "a_b"];
+  for (const name of bad) {
+    const context = await linked();
+    const result = await context.tool("tool.open_trip_on_phone", { to: { lat: 1.28, lon: 103.85 }, to_name: name });
+    assert.deepEqual(result, { error: "invalid", field: "to_name" }, JSON.stringify(name));
+    assert.equal(context.pushes.length, 0);
+  }
+});
+
+test("alert, live and reminder calls charge the per-link limit before any LTA read or catalogue load", async () => {
+  const calls = [
+    ["tool.send_leave_alert", { stop_code: "09037", service: "14" }, (r) => r.reason === "rate_limited"],
+    ["tool.start_live_activity", { stop_code: "09037", service: "14" }, (r) => r.state === "rate_limited"],
+    ["tool.set_leave_reminder", { stop_code: "09037", service: "14", days: ["mon"], from: "07:00", to: "07:30", walk_minutes: 5 }, (r) => r.error === "rate_limited"],
+  ];
+  for (const [op, args, refused] of calls) {
+    const context = await linked();
+    const loads = context.state.stopLoads;
+    context.data.links.data[LINK].counters = { reads: { b: hourBucket, n: 60, at: NOW } };
+    const result = await context.tool(op, args);
+    assert.ok(refused(result), `${op} ${JSON.stringify(result)}`);
+    assert.equal(context.fetches.length, 0, op);
+    assert.equal(context.state.stopLoads, loads, op);
+    assert.equal(context.pushes.length, 0, op);
+  }
+});
+
+test("alert, live and reminder calls still work and cost one read each", async () => {
+  for (const [op, args] of [
+    ["tool.send_leave_alert", { stop_code: "09037", service: "14" }],
+    ["tool.start_live_activity", { stop_code: "09037", service: "14" }],
+    ["tool.set_leave_reminder", { stop_code: "09037", service: "14", days: ["mon"], from: "07:00", to: "07:30", walk_minutes: 5 }],
+  ]) {
+    const context = await linked();
+    await context.tool(op, args);
+    assert.equal(context.record().counters.reads?.n ?? 0, op === "tool.set_leave_reminder" ? 1 : 1, op);
+  }
+});
+
+test("the stop catalogue refresh reads LTA through the shared budget and stops at the pause", async () => {
+  const { fetchBusStops } = require("../src/aiStops");
+  const store = memoryRef({}, { nullFirst: true });
+  const clock = { at: NOW };
+  const quiet = { info() {}, warn() {} };
+  const gate = makeLtaGate({ store: () => store, now: () => clock.at, limit: 4, log: quiet });
+  let pages = 0;
+  const page = async () => {
+    pages += 1;
+    return { ok: true, status: 200, json: async () => ({ value: Array.from({ length: 500 }, (_, i) => ({ BusStopCode: String(10000 + i) })) }) };
+  };
+  await assert.rejects(fetchBusStops("key", gate.fetcher(page)), (error) => error.busy === true);
+  assert.equal(pages, 4);
+  clock.at += 60_000;
+  const refused = makeLtaGate({ store: () => store, now: () => clock.at, limit: 40, log: quiet });
+  await assert.rejects(fetchBusStops("key", refused.fetcher(async () => ({ ok: false, status: 403, json: async () => ({}) }))), /LTA 403/);
+  await assert.rejects(gate.guard(async () => "bus"), (error) => error.busy === true);
+});
+
+test("the connector counts Pro lookups in its own bucket, apart from the Live Activity one", async () => {
+  const { makeRcGate } = require("../src/rcGate");
+  const data = memoryRef({}, { nullFirst: true });
+  const clock = { at: NOW };
+  const paid = makeRcGate({ store: () => data, salt: () => "s", now: () => clock.at });
+  const connector = makeRcGate({ store: () => data, salt: () => "s", now: () => clock.at, prefix: "rcai" });
+  for (let i = 0; i < 60; i += 1) assert.equal(await connector({ ip: "9.9.9.9", scope: `link-${i}` }), true);
+  assert.equal(await connector({ ip: "9.9.9.9", scope: "link-x" }), false);
+  assert.equal(await paid({ ip: "9.9.9.9", scope: "starter-1" }), true);
+  assert.ok(Object.keys(data.data).some((key) => key.startsWith("rcai:ip:")));
+  assert.ok(Object.keys(data.data).some((key) => key.startsWith("rc:ip:")));
+  const source = require("node:fs").readFileSync(require("node:path").join(__dirname, "../src/index.js"), "utf8");
+  assert.match(source, /makeRcGate\(\{\s*prefix: "rcai"/);
+});
+
+const device = (n) => `device-${String(n).repeat(4)}-abcdefgh`;
+const LINK_SET = [1, 2, 3, 4, 5].map((n) => ({ link: `link-${String(n).repeat(36)}`, secret: `secret-${String(n).repeat(40)}` }));
+const putAs = (n, dev, extra = {}) => putBody({ link: LINK_SET[n].link, secret: LINK_SET[n].secret, device: dev, ...extra });
+
+test("at the cap, links the same phone lost the reply for are discarded and the retry gets in", async () => {
+  const context = setup();
+  for (let n = 0; n < 3; n += 1) assert.equal((await context.call("PUT", putAs(n, device(7)))).statusCode, 204);
+  const retry = await context.call("PUT", putAs(3, device(7)));
+  assert.equal(retry.statusCode, 204);
+  assert.deepEqual(Object.keys(context.data.owners.data.owner1), [LINK_SET[3].link]);
+  assert.deepEqual(context.revokes.map((r) => r.link).sort(), [0, 1, 2].map((n) => LINK_SET[n].link).sort());
+  for (let n = 0; n < 3; n += 1) assert.equal(context.data.links.data[LINK_SET[n].link], undefined);
+});
+
+test("at the cap, links with no assistants that are over an hour old are discarded", async () => {
+  const context = setup();
+  for (let n = 0; n < 3; n += 1) await context.call("PUT", putAs(n, device(n + 1)));
+  assert.equal((await context.call("PUT", putAs(3, device(9)))).statusCode, 422);
+  context.clock.at += 61 * 60_000;
+  for (const n of [0, 1, 2]) context.data.links.data[LINK_SET[n].link].keepAt = context.clock.at;
+  assert.equal((await context.call("PUT", putAs(3, device(9)))).statusCode, 204);
+  assert.deepEqual(Object.keys(context.data.owners.data.owner1), [LINK_SET[3].link]);
+});
+
+test("at the cap, links that have an assistant, and young empty ones from another phone, stay", async () => {
+  const context = setup();
+  for (let n = 0; n < 3; n += 1) await context.call("PUT", putAs(n, device(n + 1)));
+  await context.internal({ op: "grant.created", link: LINK_SET[0].link, grant: GRANT, client: "Claude" });
+  context.clock.at += 61 * 60_000;
+  for (const n of [0, 1, 2]) context.data.links.data[LINK_SET[n].link].keepAt = context.clock.at;
+  assert.equal((await context.call("PUT", putAs(3, device(9)))).statusCode, 204);
+  assert.deepEqual(Object.keys(context.data.owners.data.owner1).sort(), [LINK_SET[0].link, LINK_SET[3].link].sort());
+  const young = setup();
+  for (let n = 0; n < 3; n += 1) await young.call("PUT", putAs(n, device(n + 1)));
+  young.clock.at += 30 * 60_000;
+  assert.equal((await young.call("PUT", putAs(3, device(9)))).statusCode, 422);
+  assert.equal(young.revokes.length, 0);
+});
+
+test("four links claimed at the same moment leave exactly three", async () => {
+  const context = setup();
+  const answers = await Promise.all([0, 1, 2, 3].map((n) => context.call("PUT", putAs(n, device(n + 1)))));
+  assert.deepEqual(answers.map((r) => r.statusCode).sort(), [204, 204, 204, 422]);
+  assert.equal(Object.keys(context.data.owners.data.owner1).length, 3);
+  assert.equal(Object.keys(context.data.links.data).length, 3);
 });

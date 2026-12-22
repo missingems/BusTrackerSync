@@ -7,6 +7,7 @@ const FORECAST_LINES = { NS: "NSL", EW: "EWL", CG: "CGL", NE: "NEL", CC: "CCL", 
 const STATION_CODE = /^([A-Z]{2,3})(\d{0,2})$/;
 const LEVELS = { l: "low", m: "moderate", h: "high" };
 const MAX_SLOTS = 48;
+const AFTER_MIDNIGHT = 240;
 const PAST_SLOTS = 15 * 60_000;
 const MAX_TRIP_NAME = 60;
 const TRIP_LIFETIME = 3600;
@@ -97,7 +98,7 @@ const clock = (minutes) => `${String(Math.floor(minutes / 60) % 24).padStart(2, 
 
 function window(first, last) {
   if (!Number.isInteger(first) || !Number.isInteger(last) || first < 0 || last < 0) return null;
-  return { first: clock(first), last: clock(last), last_next_day: last < first };
+  return { first: clock(first), last: clock(last), last_next_day: last < first || last < AFTER_MIDNIGHT };
 }
 
 function hoursFor(table, stop, service) {

@@ -59,7 +59,15 @@ function makeLtaGate({ store, now = () => Date.now(), limit = LIMIT, pause = PAU
     }
   }
 
-  return { take, refused, guard };
+  function fetcher(read = fetch) {
+    return (url, init) => guard(async () => {
+      const response = await read(url, init);
+      if ([401, 403, 429].includes(response.status)) throw new Error(`LTA ${response.status}`);
+      return response;
+    });
+  }
+
+  return { take, refused, guard, fetcher };
 }
 
 module.exports = { makeLtaGate, LIMIT, PAUSE };

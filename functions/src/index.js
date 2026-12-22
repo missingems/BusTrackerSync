@@ -65,23 +65,25 @@ const aiOwners = () => getDatabase().ref("aiOwners");
 const aiLta = makeLtaGate({ store: aiPairing });
 let serviceHours = null;
 const aiHours = () => (serviceHours ??= JSON.parse(fs.readFileSync(path.join(__dirname, "..", "data", "serviceHours.json"), "utf8")));
+const aiSalt = () => {
+  try {
+    return AI_LINK_SECRET.value();
+  } catch {
+    return "";
+  }
+};
 const aiProStatus = makeProStatus({
   secret: revenueCatKey,
-  allow: makeRcGate({
-    store: aiPairing,
-    salt: () => {
-      try {
-        return AI_LINK_SECRET.value();
-      } catch {
-        return "";
-      }
-    },
-  }),
+  allow: makeRcGate({ store: aiPairing, salt: aiSalt }),
+});
+const connectorProStatus = makeProStatus({
+  secret: revenueCatKey,
+  allow: makeRcGate({ prefix: "rcai", store: aiPairing, salt: aiSalt }),
 });
 const aiStops = makeCatalogue({
   store: () => getDatabase().ref("aiStops"),
   sequences: () => getDatabase().ref("serviceStops"),
-  fetchStops: () => fetchBusStops(LTA_ACCOUNT_KEY.value()),
+  fetchStops: () => fetchBusStops(LTA_ACCOUNT_KEY.value(), aiLta.fetcher()),
 });
 
 async function record(rounds, started, error) {
@@ -322,7 +324,7 @@ exports.aiLink = onRequest(
     pairings: aiPairing,
     starters,
     proOwner,
-    proStatus: aiProStatus,
+    proStatus: connectorProStatus,
     stops: aiStops,
     ruleIndex: aiRules,
     owners: aiOwners,

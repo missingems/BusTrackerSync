@@ -674,8 +674,8 @@ test("an unknown stop or service is refused before any LTA read, and an unlinked
   assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "11111", grant: "nobody" }), UNLINKED_REPLY);
   assert.deepEqual(context.fetches, []);
   assert.deepEqual(context.pushes, []);
-  assert.equal(context.record().counters, null);
-  assert.equal(context.record().usedAt ?? null, null);
+  assert.deepEqual(Object.keys(context.record().counters), ["reads"]);
+  assert.equal(context.record().counters.reads.n, 4);
 });
 
 test("arrivals, alerts, live starts and rules fall back to the live board when the catalogue cannot load", async () => {
@@ -1078,7 +1078,7 @@ test("send_leave_alert checks its gap and daily count before reading LTA", async
   const before = context.fetches.length;
   assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "83139", service: "8" }), { sent: false, reason: "rate_limited" });
   assert.equal(context.fetches.length, before);
-  assert.equal(context.record().counters.reads.n, 1);
+  assert.equal(context.record().counters.reads.n, 2);
 });
 
 test("every LTA read made for a tool charges the reads budget", async () => {

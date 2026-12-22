@@ -56,14 +56,14 @@ const forecastBody = (day) => JSON.stringify({
 
 const hoursTable = { "09037": { 14: [330, 1425, 340, 1420, 350, 1410], 174: [360, 30, -1, -1, 400, 1380] } };
 
-function setup({ owner = "owner1", limit = 40, cap = true } = {}) {
+function setup({ owner = "owner1", limit = 40, cap = true, hours = hoursTable } = {}) {
   const first = { nullFirst: true };
   const data = { links: memoryRef({}, first), pairings: memoryRef({}, first), starters: memoryRef({}, first), rules: memoryRef({}, first), owners: memoryRef({}, first), crowd: memoryRef({}, first) };
   const clock = { at: NOW };
   const pushes = [];
   const revokes = [];
   const fetches = [];
-  const state = { status: null, revokeFails: false, lta: "ok", push: { status: 200, reason: null }, train: "ok", trainReads: 0 };
+  const state = { stopLoads: 0, status: null, revokeFails: false, lta: "ok", push: { status: 200, reason: null }, train: "ok", trainReads: 0 };
   const bus = (seconds) => ({ EstimatedArrival: new Date(clock.at + seconds * 1000).toISOString(), Load: "SEA", Type: "DD" });
   const lta = makeLtaGate({ store: () => data.pairings, now: () => clock.at, limit, log: { info() {}, warn() {} } });
   const handler = makeAILinkHandler({
@@ -73,7 +73,7 @@ function setup({ owner = "owner1", limit = 40, cap = true } = {}) {
     ruleIndex: () => data.rules,
     owners: cap ? () => data.owners : null,
     lta,
-    hours: () => hoursTable,
+    hours: () => hours,
     crowdForecasts: () => data.crowd,
     fetchTrainAlerts: async () => {
       state.trainReads += 1;
@@ -83,7 +83,10 @@ function setup({ owner = "owner1", limit = 40, cap = true } = {}) {
     },
     proOwner: async (transaction) => (transaction === "pro" ? owner : null),
     proStatus: async (transaction, customer, extra) => (state.status ? state.status(transaction, customer, extra) : { owner: transaction === "pro" ? owner : null, expires: null }),
-    stops: async () => catalogue(),
+    stops: async () => {
+      state.stopLoads += 1;
+      return catalogue();
+    },
     fetchStop: async (code) => {
       fetches.push(code);
       if (state.lta === "down") throw new Error(`LTA 503 for ${code}`);

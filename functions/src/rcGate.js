@@ -5,7 +5,7 @@ const LIMIT = 6;
 const IP_LIMIT = 60;
 const SWEEP_AFTER = 15 * 60 * 1000;
 
-function makeRcGate({ store, salt = () => "", now = () => Date.now() }) {
+function makeRcGate({ store, salt = () => "", now = () => Date.now(), prefix = "rc" }) {
   const hash = (value) => crypto.createHash("sha256").update(`${salt()}|${value}`).digest("hex").slice(0, 32);
 
   async function take(key, at, limit) {
@@ -23,8 +23,8 @@ function makeRcGate({ store, salt = () => "", now = () => Date.now() }) {
 
   return async function allow({ ip, scope }) {
     const at = now();
-    if (!(await take(`rc:ip:${hash(ip ?? "unknown")}`, at, IP_LIMIT))) return false;
-    return scope ? take(`rc:scope:${hash(scope)}`, at, LIMIT) : true;
+    if (!(await take(`${prefix}:ip:${hash(ip ?? "unknown")}`, at, IP_LIMIT))) return false;
+    return scope ? take(`${prefix}:scope:${hash(scope)}`, at, LIMIT) : true;
   };
 }
 

@@ -30,6 +30,7 @@ const ENVIRONMENTS = ["sandbox", "production"];
 const LINK_LIFETIME = 90 * 24 * 3600 * 1000;
 const PRO_GRACE = 7 * 24 * 3600 * 1000;
 const OWNER_LINKS = 3;
+const ORPHAN_AGE = 3_600_000;
 const CAPS = ["trip"];
 const TRAIN_CACHE = 60_000;
 const STATION_QUERY = /^[A-Za-z0-9 .'-]{2,40}$/;
@@ -93,6 +94,15 @@ function verified(header, secret, body, at) {
 
 function validSecret(value) {
   return typeof value === "string" && value.length >= 32 && value.length <= 256;
+}
+
+const NAME_CHARS = /^[\p{L}\p{M}\p{N} .,'\u2019&()#\u2013-]+$/u;
+const WEB_NAME = /(www\.|\b[a-z0-9-]+\.(com|net|org|sg|io|app|co|me|ly|gov|edu|xyz|info|dev)\b)/i;
+
+function safeName(value) {
+  const clean = value.trim();
+  const length = Array.from(clean).length;
+  return length >= 1 && length <= MAX_TRIP_NAME && NAME_CHARS.test(clean) && !WEB_NAME.test(clean);
 }
 
 function text(value) {
@@ -390,15 +400,21 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
 
   const release = (owner, link) => freeSlot(owners, owner, link);
 
-  async function claimSlot(owner, link, at, { force }) {
+  async function claimSlot(owner, link, at, { force, device }) {
     if (!owners || typeof owner !== "string") return true;
     const slot = owners().child(owner);
     const listed = (await slot.get()).val() ?? {};
     const dead = [];
+    const orphans = [];
     for (const other of Object.keys(listed)) {
       if (other === link) continue;
       const record = (await links().child(other).get()).val();
       if (!alive(record, at) || record.owner !== owner) dead.push(other);
+      else if ((typeof device === "string" && record.device === device) || (Object.keys(record.clients ?? {}).length === 0 && at - (Number(listed[other]) || 0) > ORPHAN_AGE)) orphans.push(other);
+    }
+    if (!force && !(link in listed) && Object.keys(listed).length - dead.length >= OWNER_LINKS) {
+      for (const other of orphans) await discard(other);
+      dead.push(...orphans);
     }
     let granted = false;
     await slot.transaction((current) => {
@@ -451,7 +467,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
       return response.status(403).send("not pro");
     }
 
-    if (!(await claimSlot(owner ?? null, link, at, { force: Boolean(current) || emulated }))) return response.status(422).json({ error: "too_many_links" });
+    if (!(await claimSlot(owner ?? null, link, at, { force: Boolean(current) || emulated, device }))) return response.status(422).json({ error: "too_many_links" });
 
     let outcome = "denied";
     await links().child(link).transaction((record) => {
@@ -865,6 +881,11 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     };
   }
 
+  async function chargeFirst(body, at) {
+    const out = await readCharge(body.link, body.grant, at, () => ({ ok: true }));
+    return out.ok ? null : out;
+  }
+
   function alertCheck(record) {
     if (!record.allow?.alerts || !record.alertToken) return { out: { sent: false, reason: "alerts_off" } };
     return { ok: true };
@@ -875,15 +896,16 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     if (invalid) return invalid;
     const given = body.walk_minutes ?? null;
     if (given !== null && !walkValue(given)) return { error: "invalid", field: "walk_minutes" };
+    const first = await chargeFirst(body, at);
+    if (first) return first.error === "rate_limited" ? { sent: false, reason: "rate_limited" } : first;
     const located = await locate(body, at, true);
     if (located.unlinked) return UNLINKED;
     if (located.fail) return { sent: false, reason: located.fail };
     const gate = await use(body.link, body.grant, at, (current) => {
       const checked = alertCheck(current);
       if (checked.out) return checked;
-      const counters = charge(current.counters, "reads", at);
-      if (!charge(current.counters, "alert", at) || !counters) return { out: { sent: false, reason: "rate_limited" } };
-      return { out: { open: true }, record: { ...current, counters } };
+      if (!charge(current.counters, "alert", at)) return { out: { sent: false, reason: "rate_limited" } };
+      return { out: { open: true } };
     });
     if (!gate.open) return gate;
     const fetched = await board(body.stop_code);
@@ -927,6 +949,8 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
   async function startLive(body, at) {
     const invalid = stopArgs(body) ?? serviceArgs(body);
     if (invalid) return invalid;
+    const first = await chargeFirst(body, at);
+    if (first) return first.error === "rate_limited" ? { state: "rate_limited" } : first;
     const located = await locate(body, at, true);
     if (located.unlinked) return UNLINKED;
     if (located.fail) return { error: located.fail };
@@ -939,7 +963,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
       const again = check(current);
       if (again.out) return again;
       const live = charge(current.counters, "live", at);
-      const counters = live && charge(live, "reads", at);
+      const counters = live;
       if (!counters || !charge(current.counters, "nobus", at)) return { out: { state: "rate_limited" } };
       claim = { before: current.counters?.live ?? null, starter: current.starter, owner: current.owner ?? null, info: again.info };
       return { out: { claimed: true }, record: { ...current, counters } };
@@ -985,6 +1009,8 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     const length = minutesOf(to) - minutesOf(from);
     if (length <= 0 || length > MAX_RULE_WINDOW) return { error: "invalid", field: "time" };
     if (walk !== null && !walkValue(walk)) return { error: "invalid", field: "walk_minutes" };
+    const first = await chargeFirst(body, at);
+    if (first) return first;
     const located = await locate(body, at, true);
     if (located.unlinked) return UNLINKED;
     if (located.fail) return { error: located.fail };
@@ -1033,8 +1059,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
 
   function tripName(value) {
     if (value === undefined || value === null) return null;
-    const clean = text(value);
-    return clean && Array.from(clean).length <= MAX_TRIP_NAME ? clean : false;
+    return typeof value === "string" && safeName(value) ? value.trim() : false;
   }
 
   async function openTrip(body, at) {
@@ -1047,9 +1072,15 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     if (toName === false) return { error: "invalid", field: "to_name" };
     if (fromName === false) return { error: "invalid", field: "from_name" };
     const ends = [to, from].filter(Boolean);
+    const first = await readCharge(body.link, body.grant, at, () => ({ ok: true }));
+    if (!first.ok) return first;
+    let toTitle = toName;
+    let fromTitle = fromName;
     if (ends.some((end) => end.stop_code !== undefined)) {
       const map = await loadStops();
       if (map && ends.some((end) => end.stop_code !== undefined && !map.get(end.stop_code))) return { error: "unknown_stop" };
+      toTitle = to.stop_code !== undefined ? map?.get(to.stop_code)?.name ?? null : toName;
+      fromTitle = from?.stop_code !== undefined ? map?.get(from.stop_code)?.name ?? null : fromName;
     }
     let claim = null;
     const out = await use(body.link, body.grant, at, (current) => {
@@ -1061,7 +1092,7 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
       return { out: { claimed: true }, record: { ...current, counters } };
     });
     if (!out.claimed) return out;
-    const push = tripPush({ link: body.link, from, to, fromName, toName, client: claim.client, now: at });
+    const push = tripPush({ link: body.link, from, to, fromName: fromTitle, toName: toTitle, client: claim.client, now: at });
     const apns = makeAPNs();
     let sent;
     try {
@@ -1140,9 +1171,11 @@ function makeAILinkHandler({ links, pairings, starters, proOwner, stops: loadSto
     const stop = map?.get(body.stop_code) ?? null;
     const rows = hoursFor(hours(), body.stop_code, service);
     if (!rows.length) {
-      if (map && !stop) return { error: "unknown_stop" };
-      if (service && stop) return { error: "unknown_service" };
       if (!map) return { error: "unavailable" };
+      if (!stop) return { error: "unknown_stop" };
+      if (map.servicesKnown === false) return { error: "unavailable" };
+      if (service && !stop.services.includes(service)) return { error: "unknown_service" };
+      if (stop.services.length) return { error: "hours_unknown" };
     }
     return { stop_code: body.stop_code, stop_name: stop?.name ?? body.stop_code, services: rows };
   }
