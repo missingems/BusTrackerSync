@@ -8,6 +8,7 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { defineSecret, defineString, defineInt } = require("firebase-functions/params");
 const { APNs, RecordingAPNs } = require("./apns");
 const { pollFor, pollRound, fetchStop } = require("./poller");
+const { makeRelayHandler, makeRelayedFetch } = require("./busRelay");
 const { proOwner, proCheck, makeProStatus, validCustomer } = require("./entitlement");
 const { makeRcGate } = require("./rcGate");
 const { claim } = require("./owners");
@@ -47,6 +48,7 @@ const revenueCatKey = () => {
 };
 
 const emulated = process.env.FUNCTIONS_EMULATOR === "true";
+const BUS_RELAY_URL = emulated || !process.env.GCLOUD_PROJECT ? "" : `https://${REGION}-${process.env.GCLOUD_PROJECT}.cloudfunctions.net/busRelay`;
 const activities = () => getDatabase().ref("liveActivities");
 const owners = () => getDatabase().ref("liveActivityOwners");
 const endedActivities = () => getDatabase().ref("liveActivitiesEnded");
@@ -197,6 +199,14 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI
   return response.status(204).end();
 });
 
+exports.busRelay = onRequest(
+  {
+    region: REGION, maxInstances: 1, concurrency: 40, cpu: 1, memory: "256MiB", timeoutSeconds: 10, secrets: [LTA_ACCOUNT_KEY],
+    networkInterface: { network: "nextstop-egress", subnetwork: "nextstop-egress-sg" }, vpcEgress: "ALL_TRAFFIC",
+  },
+  makeRelayHandler({ accountKey: () => LTA_ACCOUNT_KEY.value() }),
+);
+
 exports.pollLiveActivities = onSchedule(
   { region: REGION, schedule: "every 1 minutes", timeoutSeconds: 60, maxInstances: 1, cpu: "gcf_gen1", secrets: [LTA_ACCOUNT_KEY, APNS_KEY] },
   async () => {
@@ -204,9 +214,11 @@ exports.pollLiveActivities = onSchedule(
     const started = Date.now();
     let rounds = [];
     let failure = null;
+    const route = makeRelayedFetch({ url: BUS_RELAY_URL, isOff: async () => (await getDatabase().ref("busRelay/off").get()).val() === true, direct: fetchStop });
     try {
-      rounds = await pollFor(58_000, POLL_SECONDS.value() * 1000, { ref: activities(), accountKey: LTA_ACCOUNT_KEY.value(), apns });
+      rounds = await pollFor(58_000, POLL_SECONDS.value() * 1000, { ref: activities(), accountKey: LTA_ACCOUNT_KEY.value(), apns, fetcher: route.fetcher });
       if (rounds.some((round) => round.registrations > 0)) console.log(JSON.stringify(rounds));
+      if (route.stats.relay + route.stats.direct + route.stats.refused + route.stats.relayErrors > 0) console.log(JSON.stringify({ route: route.stats }));
     } catch (error) {
       failure = error;
       throw error;
