@@ -1,0 +1,676 @@
+{
+  "tool.list_favourites": [
+    {
+      "shared": true,
+      "folders": [
+        {
+          "name": "Home",
+          "stops": [
+            {
+              "stop_code": "09037",
+              "stop_name": "Orchard Stn",
+              "road": "Orchard Blvd",
+              "services": [
+                "14",
+                "174"
+              ],
+              "walk_minutes": 5
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "error": "unlinked"
+    },
+    {
+      "error": "pro_ended"
+    },
+    {
+      "error": "rate_limited"
+    }
+  ],
+  "tool.find_stops": [
+    {
+      "stops": [
+        {
+          "code": "09037",
+          "name": "Orchard Stn",
+          "road": "Orchard Blvd",
+          "services": [
+            "14",
+            "99",
+            "174"
+          ]
+        },
+        {
+          "code": "22222",
+          "name": "Aft Orchard Rd",
+          "road": "Orchard Rd",
+          "services": [
+            "14",
+            "174"
+          ]
+        }
+      ]
+    },
+    {
+      "error": "invalid",
+      "field": "query"
+    },
+    {
+      "error": "unlinked"
+    },
+    {
+      "error": "pro_ended"
+    },
+    {
+      "error": "rate_limited"
+    }
+  ],
+  "tool.plan_trip": [
+    {
+      "options": [
+        {
+          "service": "14",
+          "board": {
+            "stop_code": "09037",
+            "name": "Orchard Stn",
+            "road": "Orchard Blvd",
+            "walk_m": 0
+          },
+          "alight": {
+            "stop_code": "22222",
+            "name": "Aft Orchard Rd",
+            "road": "Orchard Rd",
+            "walk_m": 0
+          },
+          "stops": 1
+        },
+        {
+          "service": "174",
+          "board": {
+            "stop_code": "09037",
+            "name": "Orchard Stn",
+            "road": "Orchard Blvd",
+            "walk_m": 0
+          },
+          "alight": {
+            "stop_code": "22222",
+            "name": "Aft Orchard Rd",
+            "road": "Orchard Rd",
+            "walk_m": 0
+          },
+          "stops": 1
+        }
+      ]
+    },
+    {
+      "error": "invalid",
+      "field": "from"
+    },
+    {
+      "error": "unlinked"
+    },
+    {
+      "error": "pro_ended"
+    },
+    {
+      "error": "rate_limited"
+    }
+  ],
+  "tool.get_arrivals": [
+    {
+      "stop_code": "09037",
+      "stop_name": "Orchard Stn",
+      "road": "Orchard Blvd",
+      "fetched_at": 1797901200000,
+      "services": [
+        {
+          "service": "14",
+          "buses": [
+            {
+              "minutes": 3,
+              "eta": 1797901400000,
+              "load": "seats",
+              "type": "double"
+            },
+            {
+              "minutes": 8,
+              "eta": 1797901700000,
+              "load": "seats",
+              "type": "double"
+            }
+          ]
+        },
+        {
+          "service": "99",
+          "buses": []
+        },
+        {
+          "service": "174",
+          "buses": [
+            {
+              "minutes": 1,
+              "eta": 1797901270000,
+              "load": "seats",
+              "type": "double"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "stop_code": "09037",
+      "stop_name": "Orchard Stn",
+      "road": "Orchard Blvd",
+      "fetched_at": 1797901200000,
+      "services": [
+        {
+          "service": "14",
+          "buses": [
+            {
+              "minutes": 3,
+              "eta": 1797901400000,
+              "load": "seats",
+              "type": "double"
+            },
+            {
+              "minutes": 8,
+              "eta": 1797901700000,
+              "load": "seats",
+              "type": "double"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "error": "invalid",
+      "field": "stop_code"
+    },
+    {
+      "error": "unlinked"
+    },
+    {
+      "error": "pro_ended"
+    },
+    {
+      "error": "rate_limited"
+    },
+    {
+      "error": "unavailable"
+    },
+    {
+      "error": "busy"
+    }
+  ],
+  "tool.send_leave_alert": [
+    {
+      "sent": true,
+      "minutes": 3,
+      "next_minutes": [
+        8
+      ]
+    },
+    {
+      "sent": false,
+      "reason": "alerts_off"
+    },
+    {
+      "sent": false,
+      "reason": "unavailable"
+    },
+    {
+      "error": "invalid",
+      "field": "stop_code"
+    },
+    {
+      "error": "unlinked"
+    },
+    {
+      "error": "pro_ended"
+    },
+    {
+      "sent": false,
+      "reason": "rate_limited"
+    }
+  ],
+  "tool.start_live_activity": [
+    {
+      "state": "started"
+    },
+    {
+      "error": "invalid",
+      "field": "stop_code"
+    },
+    {
+      "error": "unlinked"
+    },
+    {
+      "error": "pro_ended"
+    },
+    {
+      "state": "rate_limited"
+    },
+    {
+      "state": "unavailable"
+    },
+    {
+      "state": "off"
+    }
+  ],
+  "tool.get_train_status": [
+    {
+      "status": "disrupted",
+      "lines": [
+        {
+          "line": "NEL",
+          "direction": "Punggol",
+          "from": "HarbourFront",
+          "to": "Dhoby Ghaut",
+          "stations": 5,
+          "free_bus": "some_stations"
+        }
+      ],
+      "as_of": 1797901200000
+    },
+    {
+      "status": "disrupted",
+      "lines": [
+        {
+          "line": "NEL",
+          "direction": "Punggol",
+          "from": "HarbourFront",
+          "to": "Dhoby Ghaut",
+          "stations": 5,
+          "free_bus": "none"
+        }
+      ],
+      "as_of": 1797901200000
+    },
+    {
+      "status": "disrupted",
+      "lines": [
+        {
+          "line": "NEL",
+          "direction": "Punggol",
+          "from": "HarbourFront",
+          "to": "Dhoby Ghaut",
+          "stations": 5,
+          "free_bus": "island_wide"
+        }
+      ],
+      "as_of": 1797901200000
+    },
+    {
+      "status": "normal",
+      "lines": [],
+      "as_of": 1797901200000
+    },
+    {
+      "error": "unlinked"
+    },
+    {
+      "error": "pro_ended"
+    },
+    {
+      "error": "rate_limited"
+    },
+    {
+      "error": "unavailable"
+    },
+    {
+      "error": "busy"
+    }
+  ],
+  "tool.get_train_crowd": [
+    {
+      "station": "Dhoby Ghaut",
+      "stations": [
+        {
+          "code": "NS24",
+          "line": "NSL",
+          "slots": [
+            {
+              "start": "2026-12-22T09:00:00+08:00",
+              "level": "high"
+            },
+            {
+              "start": "2026-12-22T09:30:00+08:00",
+              "level": "low"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "station": "Dhoby Ghaut",
+      "stations": [
+        {
+          "code": "NS24",
+          "line": "NSL",
+          "slots": [
+            {
+              "start": "2026-12-22T10:00:00+08:00",
+              "level": "low"
+            },
+            {
+              "start": "2026-12-22T11:00:00+08:00",
+              "level": "moderate"
+            },
+            {
+              "start": "2026-12-22T12:00:00+08:00",
+              "level": "high"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "error": "invalid",
+      "field": "station"
+    },
+    {
+      "error": "unlinked"
+    },
+    {
+      "error": "pro_ended"
+    },
+    {
+      "error": "rate_limited"
+    },
+    {
+      "error": "unknown_station"
+    }
+  ],
+  "tool.get_service_route": [
+    {
+      "service": "14",
+      "directions": [
+        {
+          "direction": 1,
+          "stops": [
+            {
+              "stop_code": "09037",
+              "name": "Orchard Stn",
+              "road": "Orchard Blvd"
+            },
+            {
+              "stop_code": "22222",
+              "name": "Aft Orchard Rd",
+              "road": "Orchard Rd"
+            }
+          ]
+        },
+        {
+          "direction": 2,
+          "stops": [
+            {
+              "stop_code": "22222",
+              "name": "Aft Orchard Rd",
+              "road": "Orchard Rd"
+            },
+            {
+              "stop_code": "09037",
+              "name": "Orchard Stn",
+              "road": "Orchard Blvd"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "error": "invalid",
+      "field": "service"
+    },
+    {
+      "error": "unlinked"
+    },
+    {
+      "error": "pro_ended"
+    },
+    {
+      "error": "rate_limited"
+    },
+    {
+      "error": "unknown_service"
+    }
+  ],
+  "tool.get_service_hours": [
+    {
+      "stop_code": "09037",
+      "stop_name": "Orchard Stn",
+      "services": [
+        {
+          "service": "14",
+          "weekday": {
+            "first": "05:30",
+            "last": "23:45",
+            "last_next_day": false
+          },
+          "saturday": {
+            "first": "05:40",
+            "last": "23:40",
+            "last_next_day": false
+          },
+          "sunday": {
+            "first": "05:50",
+            "last": "23:30",
+            "last_next_day": false
+          }
+        },
+        {
+          "service": "51",
+          "weekday": {
+            "first": "00:11",
+            "last": "00:29",
+            "last_next_day": true
+          },
+          "saturday": {
+            "first": "00:03",
+            "last": "00:20",
+            "last_next_day": true
+          },
+          "sunday": null
+        },
+        {
+          "service": "99",
+          "weekday": null,
+          "saturday": null,
+          "sunday": null
+        },
+        {
+          "service": "174",
+          "weekday": {
+            "first": "06:00",
+            "last": "00:30",
+            "last_next_day": true
+          },
+          "saturday": null,
+          "sunday": {
+            "first": "06:40",
+            "last": "23:00",
+            "last_next_day": false
+          }
+        }
+      ]
+    },
+    {
+      "stop_code": "09037",
+      "stop_name": "Orchard Stn",
+      "services": [
+        {
+          "service": "51",
+          "weekday": {
+            "first": "00:11",
+            "last": "00:29",
+            "last_next_day": true
+          },
+          "saturday": {
+            "first": "00:03",
+            "last": "00:20",
+            "last_next_day": true
+          },
+          "sunday": null
+        }
+      ]
+    },
+    {
+      "stop_code": "09037",
+      "stop_name": "Orchard Stn",
+      "services": [
+        {
+          "service": "99",
+          "weekday": null,
+          "saturday": null,
+          "sunday": null
+        }
+      ]
+    },
+    {
+      "error": "invalid",
+      "field": "stop_code"
+    },
+    {
+      "error": "unlinked"
+    },
+    {
+      "error": "pro_ended"
+    },
+    {
+      "error": "rate_limited"
+    },
+    {
+      "stop_code": "09037",
+      "stop_name": "Orchard Stn",
+      "services": [
+        {
+          "service": "14",
+          "weekday": {
+            "first": "05:30",
+            "last": "23:45",
+            "last_next_day": false
+          },
+          "saturday": {
+            "first": "05:40",
+            "last": "23:40",
+            "last_next_day": false
+          },
+          "sunday": {
+            "first": "05:50",
+            "last": "23:30",
+            "last_next_day": false
+          }
+        },
+        {
+          "service": "174",
+          "weekday": {
+            "first": "06:00",
+            "last": "00:30",
+            "last_next_day": true
+          },
+          "saturday": null,
+          "sunday": {
+            "first": "06:40",
+            "last": "23:00",
+            "last_next_day": false
+          }
+        }
+      ]
+    },
+    {
+      "error": "hours_unknown"
+    },
+    {
+      "error": "unknown_service"
+    },
+    {
+      "error": "unknown_stop"
+    }
+  ],
+  "tool.open_trip_on_phone": [
+    {
+      "sent": true
+    },
+    {
+      "sent": false,
+      "reason": "alerts_off"
+    },
+    {
+      "sent": false,
+      "reason": "app_update"
+    },
+    {
+      "sent": false,
+      "reason": "unavailable"
+    },
+    {
+      "error": "invalid",
+      "field": "to"
+    },
+    {
+      "error": "unlinked"
+    },
+    {
+      "error": "pro_ended"
+    },
+    {
+      "error": "rate_limited"
+    }
+  ],
+  "tool.set_leave_reminder": [
+    {
+      "id": "rule1",
+      "summary": "Bus 14 at Orchard Stn, Mon 07:00-07:30, 5 min walk"
+    },
+    {
+      "error": "invalid",
+      "field": "days"
+    },
+    {
+      "error": "unlinked"
+    },
+    {
+      "error": "pro_ended"
+    },
+    {
+      "error": "rate_limited"
+    }
+  ],
+  "tool.list_leave_reminders": [
+    {
+      "reminders": []
+    },
+    {
+      "error": "unlinked"
+    },
+    {
+      "error": "pro_ended"
+    },
+    {
+      "error": "rate_limited"
+    }
+  ],
+  "tool.delete_leave_reminder": [
+    {
+      "deleted": true
+    },
+    {
+      "error": "invalid",
+      "field": "id"
+    },
+    {
+      "error": "unlinked"
+    },
+    {
+      "error": "pro_ended"
+    },
+    {
+      "error": "rate_limited"
+    },
+    {
+      "deleted": false
+    }
+  ]
+}

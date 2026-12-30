@@ -1,5 +1,6 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const path = require("node:path");
 const { initializeApp } = require("firebase-admin/app");
 const { getDatabase, ServerValue } = require("firebase-admin/database");
 const { onRequest } = require("firebase-functions/v2/https");
@@ -7,6 +8,7 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { defineSecret, defineString, defineInt } = require("firebase-functions/params");
 const { APNs, RecordingAPNs } = require("./apns");
 const { pollFor, pollRound, fetchStop } = require("./poller");
+const { makeRelayHandler, makeRelayedFetch } = require("./busRelay");
 const { proOwner, proCheck, makeProStatus, validCustomer } = require("./entitlement");
 const { makeRcGate } = require("./rcGate");
 const { claim } = require("./owners");
@@ -17,6 +19,8 @@ const { fetchForecast, refreshForecasts, makeForecastHandler } = require("./crow
 const { makeStartHandler } = require("./watchStart");
 const { makeAILinkHandler, makeRevoke, sweep } = require("./aiLink");
 const { makeCatalogue, fetchBusStops } = require("./aiStops");
+const { makeLtaGate } = require("./aiLimit");
+const { clientIp } = require("./clientIp");
 const { pollAIRules } = require("./aiRules");
 const { alertFields, stopAlertFields } = require("./alertFields");
 
@@ -44,6 +48,7 @@ const revenueCatKey = () => {
 };
 
 const emulated = process.env.FUNCTIONS_EMULATOR === "true";
+const BUS_RELAY_URL = emulated || !process.env.GCLOUD_PROJECT ? "" : `https://${REGION}-${process.env.GCLOUD_PROJECT}.cloudfunctions.net/busRelay`;
 const activities = () => getDatabase().ref("liveActivities");
 const owners = () => getDatabase().ref("liveActivityOwners");
 const endedActivities = () => getDatabase().ref("liveActivitiesEnded");
@@ -58,23 +63,29 @@ const starters = () => getDatabase().ref("liveActivityStarters");
 const aiLinks = () => getDatabase().ref("aiLinks");
 const aiPairing = () => getDatabase().ref("aiPairing");
 const aiRules = () => getDatabase().ref("aiRules");
+const aiOwners = () => getDatabase().ref("aiOwners");
+const aiLta = makeLtaGate({ store: aiPairing });
+let serviceHours = null;
+const aiHours = () => (serviceHours ??= JSON.parse(fs.readFileSync(path.join(__dirname, "..", "data", "serviceHours.json"), "utf8")));
+const aiSalt = () => {
+  try {
+    return AI_LINK_SECRET.value();
+  } catch {
+    return "";
+  }
+};
 const aiProStatus = makeProStatus({
   secret: revenueCatKey,
-  allow: makeRcGate({
-    store: aiPairing,
-    salt: () => {
-      try {
-        return AI_LINK_SECRET.value();
-      } catch {
-        return "";
-      }
-    },
-  }),
+  allow: makeRcGate({ store: aiPairing, salt: aiSalt }),
+});
+const connectorProStatus = makeProStatus({
+  secret: revenueCatKey,
+  allow: makeRcGate({ prefix: "rcai", store: aiPairing, salt: aiSalt }),
 });
 const aiStops = makeCatalogue({
   store: () => getDatabase().ref("aiStops"),
   sequences: () => getDatabase().ref("serviceStops"),
-  fetchStops: () => fetchBusStops(LTA_ACCOUNT_KEY.value()),
+  fetchStops: () => fetchBusStops(LTA_ACCOUNT_KEY.value(), aiLta.fetcher()),
 });
 
 async function record(rounds, started, error) {
@@ -138,7 +149,7 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI
     if (remembered?.owner && remembered.until > Date.now()) {
       owner = remembered.owner;
     } else {
-      const granted = await aiProStatus(null, customer, { ip: request.ip, scope: id });
+      const granted = await aiProStatus(null, customer, { ip: clientIp(request), scope: id });
       if (granted.limited) {
         console.warn(`Registration refused 429 ${stop ? "stop" : "bus"} ${environment}: subscription check limit`);
         return response.status(429).send("slow down");
@@ -188,6 +199,14 @@ exports.liveActivity = onRequest({ region: REGION, maxInstances: 5, secrets: [AI
   return response.status(204).end();
 });
 
+exports.busRelay = onRequest(
+  {
+    region: REGION, maxInstances: 1, concurrency: 40, cpu: 1, memory: "256MiB", timeoutSeconds: 10, secrets: [LTA_ACCOUNT_KEY],
+    networkInterface: { network: "nextstop-egress", subnetwork: "nextstop-egress-sg" }, vpcEgress: "ALL_TRAFFIC",
+  },
+  makeRelayHandler({ accountKey: () => LTA_ACCOUNT_KEY.value() }),
+);
+
 exports.pollLiveActivities = onSchedule(
   { region: REGION, schedule: "every 1 minutes", timeoutSeconds: 60, maxInstances: 1, cpu: "gcf_gen1", secrets: [LTA_ACCOUNT_KEY, APNS_KEY] },
   async () => {
@@ -195,9 +214,11 @@ exports.pollLiveActivities = onSchedule(
     const started = Date.now();
     let rounds = [];
     let failure = null;
+    const route = makeRelayedFetch({ url: BUS_RELAY_URL, isOff: async () => (await getDatabase().ref("busRelay/off").get()).val() === true, direct: fetchStop });
     try {
-      rounds = await pollFor(58_000, POLL_SECONDS.value() * 1000, { ref: activities(), accountKey: LTA_ACCOUNT_KEY.value(), apns });
+      rounds = await pollFor(58_000, POLL_SECONDS.value() * 1000, { ref: activities(), accountKey: LTA_ACCOUNT_KEY.value(), apns, fetcher: route.fetcher });
       if (rounds.some((round) => round.registrations > 0)) console.log(JSON.stringify(rounds));
+      if (route.stats.relay + route.stats.direct + route.stats.refused + route.stats.relayErrors > 0) console.log(JSON.stringify({ route: route.stats }));
     } catch (error) {
       failure = error;
       throw error;
@@ -315,9 +336,14 @@ exports.aiLink = onRequest(
     pairings: aiPairing,
     starters,
     proOwner,
-    proStatus: aiProStatus,
+    proStatus: connectorProStatus,
     stops: aiStops,
     ruleIndex: aiRules,
+    owners: aiOwners,
+    lta: aiLta,
+    hours: aiHours,
+    fetchTrainAlerts: () => fetchServiceAlerts(LTA_ACCOUNT_KEY.value()),
+    crowdForecasts,
     fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
     makeAPNs: () => makeAPNs(),
     revoke: aiRevoke,
@@ -334,7 +360,7 @@ exports.pollAILeaveRules = onSchedule(
       enabled: () => AI_REMINDERS.value() === "on",
       links: aiLinks,
       ruleIndex: aiRules,
-      fetchStop: (stopCode) => fetchStop(stopCode, LTA_ACCOUNT_KEY.value()),
+      fetchStop: (stopCode) => aiLta.guard(() => fetchStop(stopCode, LTA_ACCOUNT_KEY.value())),
       makeAPNs: () => makeAPNs(),
       emulated,
     });
@@ -345,7 +371,7 @@ exports.pollAILeaveRules = onSchedule(
 exports.sweepAILinks = onSchedule(
   { region: REGION, schedule: "every 60 minutes", timeoutSeconds: 120, maxInstances: 1, secrets: [AI_LINK_SECRET] },
   async () => {
-    const result = await sweep({ links: aiLinks, pairings: aiPairing, ruleIndex: aiRules, revoke: aiRevoke });
+    const result = await sweep({ links: aiLinks, pairings: aiPairing, ruleIndex: aiRules, owners: aiOwners, revoke: aiRevoke });
     if (Object.values(result).some(Boolean)) console.log(JSON.stringify(result));
   },
 );

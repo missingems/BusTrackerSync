@@ -290,7 +290,7 @@ test("rule pushes do not use the send_leave_alert budget", async () => {
   await context.rule();
   await context.tick();
   assert.equal(context.link().counters.alert, undefined);
-  assert.equal(context.link().counters.reads, undefined);
+  assert.equal(context.link().counters.reads.n, 1);
   assert.equal((await context.internal({ op: "tool.send_leave_alert", link: LINK, grant: G1, stop_code: "09037", service: "14" })).sent, true);
 });
 

@@ -11,10 +11,10 @@ const REQUIRED = {
   stop: ["token", "stopCode", "environment", "expires", "createdAt"],
 };
 
-async function fetchStop(stopCode, accountKey) {
+async function fetchStop(stopCode, accountKey, timeout = 8000) {
   const response = await fetch(`${LTA_URL}?BusStopCode=${stopCode}`, {
     headers: { AccountKey: accountKey, accept: "application/json" },
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(timeout),
   });
   if (!response.ok) {
     const said = await response.text().then((text) => (accountKey ? text.split(accountKey).join("<key>") : text).replace(/\s+/g, " ").trim().slice(0, 200), () => "");

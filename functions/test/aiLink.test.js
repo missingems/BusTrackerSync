@@ -674,8 +674,8 @@ test("an unknown stop or service is refused before any LTA read, and an unlinked
   assert.deepEqual(await context.tool("tool.get_arrivals", { stop_code: "11111", grant: "nobody" }), UNLINKED_REPLY);
   assert.deepEqual(context.fetches, []);
   assert.deepEqual(context.pushes, []);
-  assert.equal(context.record().counters, null);
-  assert.equal(context.record().usedAt ?? null, null);
+  assert.deepEqual(Object.keys(context.record().counters), ["reads"]);
+  assert.equal(context.record().counters.reads.n, 4);
 });
 
 test("arrivals, alerts, live starts and rules fall back to the live board when the catalogue cannot load", async () => {
@@ -1078,7 +1078,7 @@ test("send_leave_alert checks its gap and daily count before reading LTA", async
   const before = context.fetches.length;
   assert.deepEqual(await context.tool("tool.send_leave_alert", { stop_code: "83139", service: "8" }), { sent: false, reason: "rate_limited" });
   assert.equal(context.fetches.length, before);
-  assert.equal(context.record().counters.reads.n, 1);
+  assert.equal(context.record().counters.reads.n, 2);
 });
 
 test("every LTA read made for a tool charges the reads budget", async () => {
@@ -1433,7 +1433,7 @@ test("peek answers the same 404 for unknown, malformed, approved, denied and exp
 test("peek is limited to 30 a minute per address and 20 per request, and keys no record for random ids", async () => {
   const context = setup();
   await context.internal({ op: "pairing.create", request: REQUEST, client: "Claude" });
-  const asked = async (request, address) => { const out = fakeResponse(); await context.handler({ method: "POST", body: { action: "peek", request }, headers: { "x-forwarded-for": "1.2.3.4" }, ip: address }, out); return out.statusCode; };
+  const asked = async (request, address) => { const out = fakeResponse(); await context.handler({ method: "POST", body: { action: "peek", request }, headers: { "x-forwarded-for": `1.2.3.4, ${address}` }, ip: "10.0.0.1" }, out); return out.statusCode; };
   for (let i = 0; i < 20; i += 1) assert.equal(await asked(REQUEST, "8.8.8.8"), 200, `peek ${i}`);
   assert.equal(await asked(REQUEST, "8.8.8.8"), 429);
   assert.equal(await asked(REQUEST, "8.8.4.4"), 429);
@@ -1556,20 +1556,20 @@ test("pairing.create takes a match of 10 to 99 and refuses anything else", async
   }
 });
 
-test("the Pro lookup gate allows 6 an hour per address and per link, and the sweep clears its counters", async () => {
+test("the Pro lookup gate allows 6 an hour per link and 60 per address, and the sweep clears its counters", async () => {
   const { makeRcGate } = require("../src/rcGate");
   const data = memoryRef({});
   const clock = { at: NOW };
   const gate = makeRcGate({ store: () => data, salt: () => "salt", now: () => clock.at });
-  for (let i = 0; i < 6; i += 1) assert.equal(await gate({ ip: "1.1.1.1", scope: `link-${i}` }), true);
-  assert.equal(await gate({ ip: "1.1.1.1", scope: "link-9" }), false);
-  assert.equal(await gate({ ip: "2.2.2.2", scope: "link-0" }), true);
-  for (let i = 0; i < 4; i += 1) assert.equal(await gate({ ip: `3.3.3.${i}`, scope: "link-0" }), true);
-  assert.equal(await gate({ ip: "3.3.3.9", scope: "link-0" }), false);
+  for (let i = 0; i < 6; i += 1) assert.equal(await gate({ ip: `1.1.1.${i}`, scope: "link-1" }), true);
+  assert.equal(await gate({ ip: "1.1.1.9", scope: "link-1" }), false);
+  for (let i = 0; i < 60; i += 1) assert.equal(await gate({ ip: "2.2.2.2", scope: `link-${i + 10}` }), true);
+  assert.equal(await gate({ ip: "2.2.2.2", scope: "link-99" }), false);
+  assert.equal(await gate({ ip: "2.2.2.3", scope: "link-99" }), true);
   assert.equal(await gate({ ip: undefined, scope: undefined }), true);
   assert.ok(Object.keys(data.data).every((key) => key.startsWith("rc:") && !key.includes("1.1.1.1") && !key.includes("link-")));
   clock.at += 3_600_000;
-  assert.equal(await gate({ ip: "1.1.1.1", scope: "link-9" }), true);
+  assert.equal(await gate({ ip: "2.2.2.2", scope: "link-99" }), true);
   const before = Object.keys(data.data).length;
   await sweep({ links: () => memoryRef({}), pairings: () => data, ruleIndex: () => memoryRef({}), revoke: async () => {}, now: () => clock.at, log: { warn() {} } });
   assert.ok(Object.keys(data.data).length < before);
